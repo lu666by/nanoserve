@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TORCH_INDEX: https://download.pytorch.org/whl/cpu
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  lint:
+    name: lint & types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install torch --index-url "$TORCH_INDEX"
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: mypy src
+
+  test:
+    name: test (${{ matrix.os }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install CPU PyTorch
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then pip install torch; else pip install torch --index-url "$TORCH_INDEX"; fi
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+
+  real-models:
+    name: real checkpoints (parity + speculative decoding)
+    runs-on: ubuntu-latest
+    env:
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+      MODELS: >-
+        HuggingFaceTB/SmolLM2-135M-Instruct
+        HuggingFaceTB/SmolLM2-360M-Instruct
+        Qwen/Qwen2.5-0.5B-Instruct
+        Qwen/Qwen3-0.6B
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install torch --index-url "$TORCH_INDEX"
+      - run: pip install -e ".[dev]"
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: models-v1-${{ hashFiles('.github/workflows/ci.yml') }}
+      - name: Download checkpoints
+        run: |
+          python - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+          for repo in os.environ["MODELS"].split():
+              snapshot_download(repo, local_dir=f"models/{repo.split('/')[1]}",
+                                allow_patterns=["*.json", "*.safetensors", "*.jinja", "*.txt"])
+          PY
+      - name: Compare with transformers
+        run: |
+          export NANOSERVE_TEST_MODELS=$(for m in $MODELS; do printf "%s:" "$PWD/models/${m#*/}"; done)
+          pytest -q tests/test_real_models.py
+      - name: Speculative decoding (SmolLM2-135M drafting for SmolLM2-360M)
+        run: |
+          python benchmarks/spec_decode.py --target models/SmolLM2-360M-Instruct \
+            --draft models/SmolLM2-135M-Instruct --k 2 4 6 --max-tokens 96 \
+            | tee -a "$GITHUB_STEP_SUMMARY"

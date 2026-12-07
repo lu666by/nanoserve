@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nanoserve"
+version = "0.1.0"
+description = "A small, readable LLM inference engine: paged KV cache, prefix caching, continuous batching, speculative decoding, OpenAI-compatible streaming API. Runs on a laptop CPU."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Boyu Lu" }]
+requires-python = ">=3.10"
+keywords = ["llm", "inference", "serving", "pagedattention", "kv-cache", "speculative-decoding", "continuous-batching", "openai"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.2",
+    "safetensors>=0.4",
+    "tokenizers>=0.19",
+    "jinja2>=3.1",
+    "aiohttp>=3.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "transformers>=4.51", "openai>=1.40", "ruff>=0.6", "mypy>=1.10"]
+
+[project.scripts]
+nanoserve = "nanoserve.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/lu666by/nanoserve"
+Issues = "https://github.com/lu666by/nanoserve/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nanoserve"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = ["slow: long-running statistical tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = true
