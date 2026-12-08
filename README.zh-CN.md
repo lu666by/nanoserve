@@ -1,6 +1,7 @@
 # nanoserve
 
 [![CI](https://github.com/lu666by/nanoserve/actions/workflows/ci.yml/badge.svg)](https://github.com/lu666by/nanoserve/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/nanoserve)](https://pypi.org/project/nanoserve/)
 ![Python](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -50,7 +51,7 @@ for chunk in stream:
 ## 安装
 
 ```bash
-pip install "nanoserve @ git+https://github.com/lu666by/nanoserve"
+pip install nanoserve
 # 只有 CPU 的机器：先装体积小的 CPU 版 PyTorch
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```

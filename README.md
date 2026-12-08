@@ -1,6 +1,7 @@
 # nanoserve
 
 [![CI](https://github.com/lu666by/nanoserve/actions/workflows/ci.yml/badge.svg)](https://github.com/lu666by/nanoserve/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/nanoserve)](https://pypi.org/project/nanoserve/)
 ![Python](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -64,7 +65,7 @@ nanoserve sits in between:
 ## Install
 
 ```bash
-pip install "nanoserve @ git+https://github.com/lu666by/nanoserve"
+pip install nanoserve
 # CPU-only machines: install the small CPU build of PyTorch first
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
