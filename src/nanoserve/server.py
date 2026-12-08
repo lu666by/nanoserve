@@ -26,6 +26,7 @@ from aiohttp import web
 
 from .engine import LLMEngine, RequestOutput
 from .sampling import SamplingParams
+from .tools import ToolCall, ToolCallStream, parse_tool_calls
 
 
 class AsyncEngine:
@@ -143,12 +144,17 @@ def _get(body: dict[str, Any], key: str, default: Any, kind: type | tuple[type, 
     return value
 
 
-def sampling_params(body: dict[str, Any], default_max_tokens: int) -> tuple[SamplingParams, int]:
+def sampling_params(
+    body: dict[str, Any], default_max_tokens: int, *, chat: bool = False
+) -> tuple[SamplingParams, int]:
     """Translate OpenAI request fields into ``(SamplingParams, n)``."""
     for key in ("presence_penalty", "frequency_penalty"):
         if body.get(key):
             raise BadRequest(f"{key} is not supported by nanoserve", key)
-    for key in ("logprobs", "top_logprobs", "echo", "best_of", "logit_bias", "tools", "suffix"):
+    unsupported = ["logprobs", "top_logprobs", "echo", "best_of", "logit_bias", "suffix"]
+    if not chat:
+        unsupported.append("tools")
+    for key in unsupported:
         if body.get(key):
             raise BadRequest(f"{key} is not supported by nanoserve", key)
     n = _get(body, "n", 1, int)
@@ -521,7 +527,35 @@ class OpenAIServer:
 
     # -- /v1/chat/completions -----------------------------------------------
 
-    def _chat_prompt(self, body: dict[str, Any]) -> list[int]:
+    @staticmethod
+    def _tools(body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        """The request's tool schemas, or ``None`` if the model must not call tools."""
+        tools = body.get("tools")
+        if not tools:
+            return None
+        if not isinstance(tools, list) or not all(
+            isinstance(t, dict)
+            and t.get("type") == "function"
+            and isinstance(t.get("function"), dict)
+            and isinstance(t["function"].get("name"), str)
+            for t in tools
+        ):
+            raise BadRequest(
+                'tools must be a list of {"type": "function", "function": {...}}', "tools"
+            )
+        choice = body.get("tool_choice", "auto")
+        if choice == "none":
+            return None
+        if choice != "auto":
+            raise BadRequest(
+                "nanoserve supports tool_choice 'auto' and 'none' (it cannot force a call)",
+                "tool_choice",
+            )
+        return tools
+
+    def _chat_prompt(
+        self, body: dict[str, Any], tools: list[dict[str, Any]] | None = None
+    ) -> list[int]:
         tokenizer = self._engine.tokenizer
         if tokenizer is None or not tokenizer.chat_template:
             raise BadRequest("this model has no chat template; use /v1/completions")
@@ -537,9 +571,12 @@ class OpenAIServer:
                 if any(not isinstance(p, dict) or p.get("type") != "text" for p in content):
                     raise BadRequest("only text content parts are supported", "messages")
                 content = "".join(p.get("text", "") for p in content)
-            normalized.append({**m, "content": content if content is not None else ""})
+            message = {**m, "content": content if content is not None else ""}
+            if isinstance(m.get("tool_calls"), list):
+                message["tool_calls"] = [_template_tool_call(c) for c in m["tool_calls"]]
+            normalized.append(message)
         try:
-            ids = tokenizer.encode_chat(normalized, add_generation_prompt=True)
+            ids = tokenizer.encode_chat(normalized, add_generation_prompt=True, tools=tools)
         except Exception as exc:  # template errors come from user-supplied messages
             raise BadRequest(f"could not apply the chat template: {exc}", "messages") from None
         self._check_prompt(ids)
@@ -548,8 +585,9 @@ class OpenAIServer:
     async def chat_completions(self, request: web.Request) -> web.StreamResponse:
         try:
             body = await self._body(request)
-            ids = self._chat_prompt(body)
-            params, n = sampling_params(body, self._engine.max_model_len - len(ids))
+            tools = self._tools(body)
+            ids = self._chat_prompt(body, tools)
+            params, n = sampling_params(body, self._engine.max_model_len - len(ids), chat=True)
         except BadRequest as exc:
             return _error(400, str(exc), exc.param)
         base_id = f"chatcmpl-{uuid.uuid4().hex}"
@@ -572,13 +610,27 @@ class OpenAIServer:
             for i in range(n):
                 await self._sse(response, chunk(i, {"role": "assistant", "content": ""}, None))
             finals: dict[int, RequestOutput] = {}
+            parsers = {i: ToolCallStream() for i in range(n)} if tools else {}
             try:
                 async for index, out in self._fan_in(jobs, base_id):
-                    if out.new_text:
-                        await self._sse(response, chunk(index, {"content": out.new_text}, None))
-                    if out.finished:
-                        finals[index] = out
-                        await self._sse(response, chunk(index, {}, out.finish_reason))
+                    text = out.new_text
+                    if index in parsers:
+                        text = parsers[index].feed(text)
+                    if text:
+                        await self._sse(response, chunk(index, {"content": text}, None))
+                    if not out.finished:
+                        continue
+                    finals[index] = out
+                    finish = out.finish_reason
+                    if index in parsers:
+                        rest, calls = parsers[index].finish()
+                        if rest:
+                            await self._sse(response, chunk(index, {"content": rest}, None))
+                        if calls:
+                            deltas = [c.to_openai(k) for k, c in enumerate(calls)]
+                            await self._sse(response, chunk(index, {"tool_calls": deltas}, None))
+                            finish = _tool_finish(finish)
+                    await self._sse(response, chunk(index, {}, finish))
             except (ValueError, RuntimeError) as exc:
                 await self._sse(response, {"error": {"message": str(exc), "type": "server_error"}})
                 return response
@@ -605,15 +657,18 @@ class OpenAIServer:
                     results[index] = out
         except (ValueError, RuntimeError) as exc:
             return _error(500, str(exc), kind="server_error")
-        choices = [
-            {
-                "index": i,
-                "message": {"role": "assistant", "content": results[i].text},
-                "logprobs": None,
-                "finish_reason": results[i].finish_reason,
-            }
-            for i in sorted(results)
-        ]
+        choices = []
+        for i in sorted(results):
+            message: dict[str, Any] = {"role": "assistant", "content": results[i].text}
+            finish = results[i].finish_reason
+            if tools:
+                content, calls = parse_tool_calls(results[i].text)
+                if calls:
+                    message = _assistant_message(content, calls)
+                    finish = _tool_finish(finish)
+            choices.append(
+                {"index": i, "message": message, "logprobs": None, "finish_reason": finish}
+            )
         return web.json_response(
             {
                 "id": base_id,
@@ -626,6 +681,32 @@ class OpenAIServer:
                 ),
             }
         )
+
+
+def _template_tool_call(call: Any) -> Any:
+    """OpenAI sends arguments as JSON text; chat templates expect a mapping."""
+    if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+        return call
+    args = call["function"].get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return call
+    return {**call, "function": {**call["function"], "arguments": args}}
+
+
+def _assistant_message(content: str, calls: list[ToolCall]) -> dict[str, Any]:
+    return {
+        "role": "assistant",
+        "content": content or None,
+        "tool_calls": [c.to_openai() for c in calls],
+    }
+
+
+def _tool_finish(finish: str | None) -> str | None:
+    # A call cut off by max_tokens still says "length"; a complete one ends the turn.
+    return "tool_calls" if finish == "stop" else finish
 
 
 def create_app(engine: LLMEngine, model_name: str) -> tuple[web.Application, AsyncEngine]:

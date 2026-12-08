@@ -24,8 +24,11 @@ def parse_bytes(text: str) -> int:
 
 def _engine_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
-        "model", help="a Hugging Face checkpoint directory (config.json + *.safetensors)"
+        "model",
+        help="a checkpoint directory (config.json + *.safetensors) or a Hugging Face Hub "
+        "repo id such as Qwen/Qwen2.5-0.5B-Instruct (downloaded once, then cached)",
     )
+    p.add_argument("--revision", default=None, help="branch, tag or commit of a Hub repo")
     p.add_argument("--device", default="cpu", help="cpu, cuda, cuda:1, mps ... (default: cpu)")
     p.add_argument(
         "--dtype",
@@ -95,11 +98,16 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     from .engine import LLMEngine
+    from .hub import is_repo_id, resolve_model
     from .sampling import SamplingParams
 
     config = _config(args)
     started = time.perf_counter()
-    engine = LLMEngine.from_pretrained(args.model, config)
+    try:
+        path = resolve_model(args.model, args.revision)
+    except FileNotFoundError as exc:
+        parser.error(str(exc))
+    engine = LLMEngine.from_pretrained(path, config)
     loaded = time.perf_counter() - started
     mc = engine.model_config
     print(
@@ -113,7 +121,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         from .server import serve as run_server
 
-        name = args.served_model_name or Path(args.model).resolve().name
+        local = Path(args.model).expanduser().is_dir()
+        name = args.served_model_name or (
+            args.model if is_repo_id(args.model) and not local else path.resolve().name
+        )
         print(f"[nanoserve] serving {name!r} on http://{args.host}:{args.port}/v1", file=sys.stderr)
         run_server(engine, name, args.host, args.port)
         return 0

@@ -14,6 +14,7 @@ import torch
 
 from .block_manager import KVCacheManager
 from .config import EngineConfig, parse_dtype
+from .hub import resolve_model
 from .model import CausalLM, load_model
 from .request import Request
 from .runner import ModelRunner
@@ -97,12 +98,17 @@ class LLMEngine:
 
     @classmethod
     def from_pretrained(cls, path: str | Path, config: EngineConfig | None = None) -> LLMEngine:
+        """Load a checkpoint directory or a Hugging Face Hub repo id (downloaded once)."""
         config = config or EngineConfig()
-        path = Path(path).expanduser()
+        path = resolve_model(path)
         dtype = parse_dtype(config.dtype)
         model = load_model(path, dtype, config.device)
         tokenizer = Tokenizer.from_pretrained(path) if (path / "tokenizer.json").exists() else None
-        draft = load_model(config.draft_model, dtype, config.device) if config.draft_model else None
+        draft = (
+            load_model(resolve_model(config.draft_model), dtype, config.device)
+            if config.draft_model
+            else None
+        )
         return cls(model, config, tokenizer=tokenizer, draft_model=draft)
 
     # -- requests ---------------------------------------------------------

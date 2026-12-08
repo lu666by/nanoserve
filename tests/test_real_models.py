@@ -117,3 +117,45 @@ def assert_same_greedy(hf, prompt: list[int], got: list[int], want: list[int]) -
     gap = (logits[want[k]] - logits[got[k]]).item()
     print(f"greedy outputs diverge at token {k}: logit gap {gap:.2e}")
     assert gap < 1e-2, f"diverged at token {k}: transformers prefers {want[k]} by {gap:.4f}"
+
+
+WEATHER_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather in a city",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string", "description": "City name"}},
+            "required": ["city"],
+        },
+    },
+}
+
+
+def test_tool_calls_with_a_real_model(checkpoint):
+    """Tool schemas render exactly as in transformers, and the model's call parses."""
+    from nanoserve.tools import parse_tool_calls
+
+    path, _, ref = checkpoint
+    tok = Tokenizer.from_pretrained(path)
+    if "tool_call" not in (tok.chat_template or ""):
+        pytest.skip("this model's chat template has no tool calling")
+    messages = [{"role": "user", "content": "What is the weather like in Paris right now?"}]
+    kwargs = {"enable_thinking": False}  # Qwen3 would think first; others ignore it
+    rendered = ref.apply_chat_template(
+        messages, tools=[WEATHER_TOOL], tokenize=False, add_generation_prompt=True, **kwargs
+    )
+    assert tok.apply_chat_template(messages, tools=[WEATHER_TOOL], **kwargs) == rendered
+
+    engine = LLMEngine.from_pretrained(path, EngineConfig(block_size=16, num_blocks=128))
+    prompt = engine.tokenizer.encode_chat(messages, tools=[WEATHER_TOOL], **kwargs)
+    engine.add_request(prompt, SamplingParams(max_tokens=96, temperature=0))
+    text = ""
+    while engine.has_unfinished_requests():
+        for out in engine.step():
+            text = out.text
+    print(f"{path.name}: {text!r}")
+    _, calls = parse_tool_calls(text)
+    assert [c.name for c in calls] == ["get_weather"], text
+    assert "paris" in calls[0].arguments.lower()

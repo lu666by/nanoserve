@@ -9,7 +9,7 @@
 一个小而可读的大模型推理引擎。它实现了 vLLM 提速的几项关键技术：**PagedAttention、自动前缀缓存、带分块预填充的连续批处理、投机解码**，并提供 **OpenAI 兼容的流式服务**。引擎本体只有约 1,500 行纯 PyTorch，能在笔记本 CPU（以及 PyTorch 支持的任何设备）上运行 Llama、Qwen2、Qwen3 的权重，并且**逐 token 对拍 Hugging Face `transformers`**。
 
 ```bash
-nanoserve serve ~/models/Qwen2.5-0.5B-Instruct --port 8000
+nanoserve serve Qwen/Qwen2.5-0.5B-Instruct --port 8000   # 首次自动下载，之后走缓存
 ```
 
 ```python
@@ -17,7 +17,7 @@ from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="unused")
 stream = client.chat.completions.create(
-    model="Qwen2.5-0.5B-Instruct",
+    model="Qwen/Qwen2.5-0.5B-Instruct",
     messages=[{"role": "user", "content": "用一句话解释分页注意力。"}],
     stream=True,
 )
@@ -45,6 +45,7 @@ for chunk in stream:
 | 采样 | [`sampling.py`](src/nanoserve/sampling.py) | temperature、top-k、top-p、min-p；每个请求有自己的随机数生成器，结果不受同批其他请求影响。 |
 | 文本 | [`tokenizer.py`](src/nanoserve/tokenizer.py) | 用 Rust `tokenizers` 读 `tokenizer.json`，用 Jinja 渲染对话模板（运行时不需要 `transformers`）；流式反分词不会吐出半个字符或半个停止串。 |
 | 服务 | [`server.py`](src/nanoserve/server.py) | `/v1/completions`、`/v1/chat/completions`（SSE 流式、`n`、`stop`、`seed`、含缓存命中数的 usage）、`/v1/models`、`/metrics`（Prometheus）；客户端断开即中止请求。 |
+| 工具调用 | [`tools.py`](src/nanoserve/tools.py) | 请求里的 `tools` 交给模型自己的对话模板渲染；模型输出的 Hermes 风格 `<tool_call>` 块（Qwen2.5、Qwen3、SmolLM2、Hermes）转换成 OpenAI 的 `tool_calls`，流式也支持：普通文本边生成边转发，工具调用攒完整再发。 |
 
 ## 安装
 
@@ -54,23 +55,46 @@ pip install "nanoserve @ git+https://github.com/lu666by/nanoserve"
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
-任何 Llama、Qwen2、Qwen3 的 Hugging Face 权重目录都可以（`config.json`、`*.safetensors`、`tokenizer.json`），例如
-`hf download Qwen/Qwen2.5-0.5B-Instruct --local-dir ~/models/Qwen2.5-0.5B-Instruct`。
+任何 Llama、Qwen2、Qwen3 权重都可以：直接写 Hugging Face Hub 仓库名，如 `Qwen/Qwen2.5-0.5B-Instruct`（只下载 `*.json`、`*.safetensors` 和分词器文件，存进标准的 Hugging Face 缓存；`--revision` 可固定分支、标签或提交），或者一个含 `config.json`、`*.safetensors`、`tokenizer.json` 的本地目录。
 
 ## 使用
 
 **服务**：任何 OpenAI 客户端都能用，见上文。
 
 ```bash
-nanoserve serve MODEL_DIR [--device cuda] [--kv-cache-memory 4GiB] \
-    [--max-num-batched-tokens 1024] [--draft-model SMALL_MODEL_DIR --num-speculative-tokens 4]
+nanoserve serve MODEL [--device cuda] [--kv-cache-memory 4GiB] \
+    [--max-num-batched-tokens 1024] [--draft-model SMALL_MODEL --num-speculative-tokens 4]
 ```
+
+**工具调用**：请求里的 `tools` 由模型自己的对话模板渲染，模型输出的 `<tool_call>` 块以 `tool_calls` 返回，流式和非流式都支持：
+
+```python
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather in a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                       "required": ["city"]},
+    },
+}]
+messages = [{"role": "user", "content": "What is the weather like in Paris right now?"}]
+reply = client.chat.completions.create(
+    model="Qwen/Qwen2.5-0.5B-Instruct", messages=messages, tools=tools, temperature=0
+).choices[0]
+call = reply.message.tool_calls[0]
+print(reply.finish_reason, call.function.name, call.function.arguments)
+messages += [reply.message, {"role": "tool", "tool_call_id": call.id,
+                             "content": '{"temperature_c": 22, "sky": "sunny"}'}]
+```
+
+`tool_choice` 可以是 `"auto"` 或 `"none"`；nanoserve 没法强制模型调用工具，所以 `"required"` 和指定函数名会直接返回 400，而不是悄悄忽略。
 
 **命令行跑一条提示词**
 
 ```bash
-nanoserve generate ~/models/SmolLM2-360M-Instruct --chat \
-    --prompt "Write a haiku about the ocean." --draft-model ~/models/SmolLM2-135M-Instruct
+nanoserve generate HuggingFaceTB/SmolLM2-360M-Instruct --chat \
+    --prompt "Write a haiku about the ocean." --draft-model HuggingFaceTB/SmolLM2-135M-Instruct
 ```
 
 **Python**
@@ -78,7 +102,7 @@ nanoserve generate ~/models/SmolLM2-360M-Instruct --chat \
 ```python
 from nanoserve import LLM, SamplingParams
 
-llm = LLM("~/models/Qwen2.5-0.5B-Instruct", max_num_seqs=32)
+llm = LLM("Qwen/Qwen2.5-0.5B-Instruct", max_num_seqs=32)
 outputs = llm.chat(
     [[{"role": "user", "content": f"讲一个关于数字 {i} 的冷知识。"}] for i in range(32)],
     SamplingParams(max_tokens=64, temperature=0.7, seed=0),
@@ -88,7 +112,7 @@ print(outputs[0].text)
 
 ## 怎么知道它是对的？
 
-推理服务的 bug 很少是崩溃，更多是掩码差一位，让模型悄悄变差一点。所以测试（79 个，笔记本上约 30 秒）尽量拿独立实现做对照：
+推理服务的 bug 很少是崩溃，更多是掩码差一位，让模型悄悄变差一点。所以测试（157 个，笔记本上约 1 分钟）尽量拿独立实现做对照：
 
 * **logits 与 `transformers` 一致**，误差约 1e-6。覆盖 Llama（Llama 3 RoPE 缩放）、带偏置和线性 RoPE 缩放的 Llama、Qwen2（共享词嵌入）、Qwen3（q/k 归一化、`head_dim ≠ hidden/heads`）。场景包括整段提示词、在已部分填充的缓存上分不均匀的块输入，以及一个同时含预填充、提示词中段分块和批量解码的扁平批次；块表故意打散。
 * **资源吃紧时贪心输出仍与 `transformers.generate` 逐 token 相同**：6 个请求每个最多需要 64 个 token，KV 缓存只给 96 个 token，每步预算 16 个 token，抢占、重算、分块预填充都会发生。
@@ -96,7 +120,8 @@ print(outputs[0].text)
 * **投机解码在贪心下精确**：k = 1、3、6 时与目标模型输出一致，抢占和前缀缓存同时发生时也一致。**在采样下保持分布**：统计检验验证拒绝采样器的输出分布等于目标分布；另一个测试截获引擎交给采样器的每一对 `(p, q)`，用 `transformers` 独立重算。
 * **带种子的采样与批次无关**：同一个种子，单独跑和混在其他请求里跑，输出相同。
 * **服务端用官方 `openai` 客户端测试**：流式与非流式一致、`n`、停止串、usage、错误响应，以及客户端断开后请求的 KV 块被释放。
-* **CI 里用真实权重**：下载 SmolLM2-135M/360M、Qwen2.5-0.5B、Qwen3-0.6B，与 `transformers` 对比分词结果、渲染后的对话模板、logits 和 32 个 token 的贪心生成。
+* **CI 里用真实权重**：下载 SmolLM2-135M/360M、Qwen2.5-0.5B、Qwen3-0.6B，与 `transformers` 对比分词结果、渲染后的对话模板（包括带工具定义的）、logits 和 32 个 token 的贪心生成；支持工具的模型还要对天气问题给出一个能被解析的工具调用。
+* **工具调用解析**：流式解析器在随机切分的文本上与整段解析逐一对比；服务端返回的 `tool_calls`（流式和非流式）都用官方客户端验证。
 
 ## 基准测试
 
@@ -147,7 +172,7 @@ nanoserve 适合学习、实验和小规模部署，不是 vLLM 的替代品：
 
 * 没有自定义内核和 CUDA Graph：注意力用 `index_select` 收集块（"参考实现"式的 PagedAttention），在 GPU 上与 vLLM 差距很大；
 * 不支持张量/流水线并行、量化、LoRA、多模态输入；
-* 不支持 logprobs、惩罚项、约束解码、工具调用（会返回 400）；
+* 不支持 logprobs、惩罚项、约束解码（会返回 400）；工具调用只解析 Hermes 的 `<tool_call>` 格式，Llama 3.x 自己的 JSON 工具格式识别不了；
 * 只支持 Llama、Qwen2、Qwen3；不支持滑动窗口注意力；RoPE 缩放只支持 `default`、`linear`、`llama3`。
 
 ## 参考

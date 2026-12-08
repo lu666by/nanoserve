@@ -15,7 +15,7 @@ device PyTorch supports), and it is tested **token for token against Hugging
 Face `transformers`**.
 
 ```bash
-nanoserve serve ~/models/Qwen2.5-0.5B-Instruct --port 8000
+nanoserve serve Qwen/Qwen2.5-0.5B-Instruct --port 8000   # downloaded once, then cached
 ```
 
 ```python
@@ -23,7 +23,7 @@ from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="unused")
 stream = client.chat.completions.create(
-    model="Qwen2.5-0.5B-Instruct",
+    model="Qwen/Qwen2.5-0.5B-Instruct",
     messages=[{"role": "user", "content": "Explain paged attention in one sentence."}],
     stream=True,
 )
@@ -59,6 +59,7 @@ nanoserve sits in between:
 | Sampling | [`sampling.py`](src/nanoserve/sampling.py) | temperature, top-k, top-p, min-p; a private seeded generator per request, so results don't depend on what else is in the batch. |
 | Text | [`tokenizer.py`](src/nanoserve/tokenizer.py) | `tokenizer.json` via Rust `tokenizers`, chat templates via Jinja (no `transformers` needed at runtime), streaming detokenization that never emits half a character or half a stop string. |
 | Server | [`server.py`](src/nanoserve/server.py) | `/v1/completions`, `/v1/chat/completions` (SSE streaming, `n`, `stop`, `seed`, usage incl. cached tokens), `/v1/models`, `/metrics` (Prometheus), aborts on client disconnect. |
+| Tool calling | [`tools.py`](src/nanoserve/tools.py) | `tools` go into the chat template; Hermes-style `<tool_call>` blocks (Qwen2.5, Qwen3, SmolLM2, Hermes) come back as OpenAI `tool_calls`, streamed too — ordinary text is forwarded as it is generated, a call is held back until it is complete. |
 
 ## Install
 
@@ -68,24 +69,51 @@ pip install "nanoserve @ git+https://github.com/lu666by/nanoserve"
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
-Any Hugging Face checkpoint directory of a Llama, Qwen2 or Qwen3 model works
-(`config.json`, `*.safetensors`, `tokenizer.json`), e.g.
-`hf download Qwen/Qwen2.5-0.5B-Instruct --local-dir ~/models/Qwen2.5-0.5B-Instruct`.
+Any Llama, Qwen2 or Qwen3 checkpoint works: a Hugging Face Hub repo id such as
+`Qwen/Qwen2.5-0.5B-Instruct` (only `*.json`, `*.safetensors` and tokenizer files are
+downloaded, into the usual Hugging Face cache; `--revision` pins a branch, tag or commit), or a
+local directory with `config.json`, `*.safetensors` and `tokenizer.json`.
 
 ## Use it
 
 **Server** — any OpenAI client works, see above.
 
 ```bash
-nanoserve serve MODEL_DIR [--device cuda] [--kv-cache-memory 4GiB] \
-    [--max-num-batched-tokens 1024] [--draft-model SMALL_MODEL_DIR --num-speculative-tokens 4]
+nanoserve serve MODEL [--device cuda] [--kv-cache-memory 4GiB] \
+    [--max-num-batched-tokens 1024] [--draft-model SMALL_MODEL --num-speculative-tokens 4]
 ```
+
+**Tool calling** — the request's `tools` are rendered by the model's own chat template, and the
+model's `<tool_call>` blocks come back as `tool_calls`, streamed or not:
+
+```python
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather in a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                       "required": ["city"]},
+    },
+}]
+messages = [{"role": "user", "content": "What is the weather like in Paris right now?"}]
+reply = client.chat.completions.create(
+    model="Qwen/Qwen2.5-0.5B-Instruct", messages=messages, tools=tools, temperature=0
+).choices[0]
+call = reply.message.tool_calls[0]
+print(reply.finish_reason, call.function.name, call.function.arguments)
+messages += [reply.message, {"role": "tool", "tool_call_id": call.id,
+                             "content": '{"temperature_c": 22, "sky": "sunny"}'}]
+```
+
+`tool_choice` may be `"auto"` or `"none"`; nanoserve cannot force a call, so `"required"` and
+named functions are rejected with a 400 rather than silently ignored.
 
 **One prompt from the command line**
 
 ```bash
-nanoserve generate ~/models/SmolLM2-360M-Instruct --chat \
-    --prompt "Write a haiku about the ocean." --draft-model ~/models/SmolLM2-135M-Instruct
+nanoserve generate HuggingFaceTB/SmolLM2-360M-Instruct --chat \
+    --prompt "Write a haiku about the ocean." --draft-model HuggingFaceTB/SmolLM2-135M-Instruct
 ```
 
 **Python**
@@ -93,7 +121,7 @@ nanoserve generate ~/models/SmolLM2-360M-Instruct --chat \
 ```python
 from nanoserve import LLM, SamplingParams
 
-llm = LLM("~/models/Qwen2.5-0.5B-Instruct", max_num_seqs=32)
+llm = LLM("Qwen/Qwen2.5-0.5B-Instruct", max_num_seqs=32)
 outputs = llm.chat(
     [[{"role": "user", "content": f"Give me a fun fact about the number {i}."}] for i in range(32)],
     SamplingParams(max_tokens=64, temperature=0.7, seed=0),
@@ -104,7 +132,7 @@ print(outputs[0].text)
 ## How do you know it's right?
 
 Serving bugs are rarely crashes; they are an off-by-one in a mask that makes
-the model slightly worse. So the test suite (79 tests, ~30 s on a laptop)
+the model slightly worse. So the test suite (157 tests, about a minute on a laptop)
 checks behaviour against an independent implementation wherever it can:
 
 * **Logits match `transformers`** to ~1e-6 for Llama (Llama 3 RoPE scaling),
@@ -132,7 +160,11 @@ checks behaviour against an independent implementation wherever it can:
   disconnect frees the request's KV blocks.
 * **Real checkpoints in CI**: SmolLM2-135M/360M, Qwen2.5-0.5B and Qwen3-0.6B
   are downloaded and compared with `transformers` — tokenizer ids, rendered
-  chat templates, logits, and 32-token greedy generations.
+  chat templates (with tool schemas too), logits, and 32-token greedy generations; and the
+  models that support tools must answer a weather question with a call that parses.
+* **Tool calls** are parsed by a streaming parser that is checked against parsing the whole text
+  at random chunk boundaries, and the server's `tool_calls` (streamed and not) go through the
+  official client.
 
 ## Benchmarks
 
@@ -212,7 +244,8 @@ replacement:
   `index_select` (the "reference" PagedAttention), so on a GPU it is far from
   vLLM;
 * no tensor/pipeline parallelism, quantization, LoRA, multimodal inputs;
-* no logprobs, penalties, guided decoding or tool calling (rejected with a 400);
+* no logprobs, penalties or guided decoding (rejected with a 400); tool calls are parsed in the
+  Hermes `<tool_call>` format only, so Llama 3.x's own JSON tool format is not recognised;
 * Llama, Qwen2 and Qwen3 only; no sliding-window attention; RoPE scaling
   `default`, `linear` and `llama3` only.
 
