@@ -69,23 +69,30 @@ nanoserve serve MODEL [--device cuda] [--kv-cache-memory 4GiB] \
 **工具调用**：请求里的 `tools` 由模型自己的对话模板渲染，模型输出的 `<tool_call>` 块以 `tool_calls` 返回，流式和非流式都支持：
 
 ```python
-tools = [{
-    "type": "function",
-    "function": {
-        "name": "get_weather",
-        "description": "Get the current weather in a city",
-        "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
-                       "required": ["city"]},
-    },
-}]
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the current weather in a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }
+]
 messages = [{"role": "user", "content": "What is the weather like in Paris right now?"}]
 reply = client.chat.completions.create(
     model="Qwen/Qwen2.5-0.5B-Instruct", messages=messages, tools=tools, temperature=0
 ).choices[0]
 call = reply.message.tool_calls[0]
 print(reply.finish_reason, call.function.name, call.function.arguments)
-messages += [reply.message, {"role": "tool", "tool_call_id": call.id,
-                             "content": '{"temperature_c": 22, "sky": "sunny"}'}]
+messages += [
+    reply.message,
+    {"role": "tool", "tool_call_id": call.id, "content": '{"temperature_c": 22, "sky": "sunny"}'},
+]
 ```
 
 `tool_choice` 可以是 `"auto"` 或 `"none"`；nanoserve 没法强制模型调用工具，所以 `"required"` 和指定函数名会直接返回 400，而不是悄悄忽略。

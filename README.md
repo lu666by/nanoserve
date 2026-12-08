@@ -87,23 +87,30 @@ nanoserve serve MODEL [--device cuda] [--kv-cache-memory 4GiB] \
 model's `<tool_call>` blocks come back as `tool_calls`, streamed or not:
 
 ```python
-tools = [{
-    "type": "function",
-    "function": {
-        "name": "get_weather",
-        "description": "Get the current weather in a city",
-        "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
-                       "required": ["city"]},
-    },
-}]
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the current weather in a city",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }
+]
 messages = [{"role": "user", "content": "What is the weather like in Paris right now?"}]
 reply = client.chat.completions.create(
     model="Qwen/Qwen2.5-0.5B-Instruct", messages=messages, tools=tools, temperature=0
 ).choices[0]
 call = reply.message.tool_calls[0]
 print(reply.finish_reason, call.function.name, call.function.arguments)
-messages += [reply.message, {"role": "tool", "tool_call_id": call.id,
-                             "content": '{"temperature_c": 22, "sky": "sunny"}'}]
+messages += [
+    reply.message,
+    {"role": "tool", "tool_call_id": call.id, "content": '{"temperature_c": 22, "sky": "sunny"}'},
+]
 ```
 
 `tool_choice` may be `"auto"` or `"none"`; nanoserve cannot force a call, so `"required"` and
