@@ -119,7 +119,16 @@ print(outputs[0].text)
 | 开启缓存，第 1 个请求 | 2,975 ms |
 | 开启缓存，第 2–10 个请求 | **137 ms**（平均），比关闭缓存快 23 倍 |
 
-**投机解码**（[`benchmarks/spec_decode.py`](benchmarks/spec_decode.py)）需要真实的目标/草稿模型对，所以放在 CI 里跑：目标模型 SmolLM2-360M-Instruct，草稿模型 SmolLM2-135M-Instruct，贪心解码（脚本会检查开关投机解码时输出文本完全相同）。每次 [CI 运行](https://github.com/lu666by/nanoserve/actions/workflows/ci.yml)的摘要里有各个 k 的接受率和加速比。
+**投机解码**（[`benchmarks/spec_decode.py`](benchmarks/spec_decode.py)）需要真实的目标/草稿模型对，所以放在 [CI](https://github.com/lu666by/nanoserve/actions/workflows/ci.yml) 里跑：目标模型 SmolLM2-360M-Instruct，草稿模型 SmolLM2-135M-Instruct，8 条对话提示词，贪心解码，最多 96 个 token，一次一个请求，fp32，2 线程的 CI 机器。脚本同时检查输出与普通贪心解码完全相同。
+
+| 每步草稿 token 数（k） | tokens/s | 加速比 | 草稿接受率 | 每次目标前向产出的 token |
+|---:|---:|---:|---:|---:|
+| –（不用草稿） | 12.3 | 1.00× | – | 1.00 |
+| 2 | 8.8 | 0.72× | 73% | 2.45 |
+| 4 | 9.5 | 0.77× | 57% | 3.26 |
+| 6 | 8.8 | 0.72× | 48% | 3.81 |
+
+草稿的接受率不低，每次目标前向最多产出 3.8 个 token，整体却变慢了。原因是这对模型在 CPU 上不适合做投机解码：135M 的草稿模型有 30 层，目标模型 32 层，单条请求时决定每步耗时的是逐层的固定开销而不是计算量，所以草稿走一步几乎和目标一样贵。只有当草稿一步比目标一步便宜得多时，投机解码才划算：层数少的草稿、大得多的目标模型，或者受显存带宽限制的 GPU。
 
 ## 工作原理
 

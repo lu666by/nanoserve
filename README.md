@@ -168,11 +168,27 @@ question; CPU, SmolLM2-135M shape.
 | caching on, requests 2–10 | **137 ms** (mean), 23× faster than without caching |
 
 **Speculative decoding** ([`benchmarks/spec_decode.py`](benchmarks/spec_decode.py))
-needs a real target/draft pair, so it runs in CI: SmolLM2-360M-Instruct as the
-target, SmolLM2-135M-Instruct as the draft, greedy decoding (the script checks
-that the text is identical with and without speculation). The summary of each
-[CI run](https://github.com/lu666by/nanoserve/actions/workflows/ci.yml) has the
-acceptance rate and speed-up for each k.
+needs a real target/draft pair, so it runs in
+[CI](https://github.com/lu666by/nanoserve/actions/workflows/ci.yml):
+SmolLM2-360M-Instruct as the target, SmolLM2-135M-Instruct as the draft, 8
+chat prompts, greedy, up to 96 tokens, one request at a time, fp32 on a
+2-thread runner. The script also checks that the output is identical to plain
+greedy decoding.
+
+| draft tokens per step (k) | tokens/s | speed-up | accepted drafts | tokens per target pass |
+|---:|---:|---:|---:|---:|
+| – (no draft) | 12.3 | 1.00× | – | 1.00 |
+| 2 | 8.8 | 0.72× | 73% | 2.45 |
+| 4 | 9.5 | 0.77× | 57% | 3.26 |
+| 6 | 8.8 | 0.72× | 48% | 3.81 |
+
+The draft is accepted often, and each target pass yields up to 3.8 tokens, yet
+the end result is slower. This pair is the wrong shape for speculation on a CPU:
+the 135M draft has 30 layers to the target's 32, and for one sequence at a
+time the per-layer overhead, not the arithmetic, sets the step time, so a
+draft step costs almost as much as a target step. Speculation pays when a
+draft step is much cheaper than a target step: a shallow draft, a much larger
+target, or a memory-bound GPU.
 
 ## How it works
 
