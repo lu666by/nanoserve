@@ -84,13 +84,36 @@ def test_greedy_generation_matches_transformers(checkpoint):
     for i, prompt in enumerate(prompts):
         ids = torch.tensor([prompt])
         with torch.no_grad():
+            # Plain greedy decoding: override the checkpoint's generation_config
+            # (Qwen2.5-Instruct ships repetition_penalty=1.1, top_k=20, ...).
             ref = hf.generate(
                 ids,
                 attention_mask=torch.ones_like(ids),
                 do_sample=False,
                 max_new_tokens=32,
+                repetition_penalty=1.0,
                 top_p=None,
                 top_k=None,
                 temperature=None,
             )
-        assert outs[f"req-{i}"].token_ids == ref[0, len(prompt) :].tolist()
+        assert_same_greedy(hf, prompt, outs[f"req-{i}"].token_ids, ref[0, len(prompt) :].tolist())
+
+
+def assert_same_greedy(hf, prompt: list[int], got: list[int], want: list[int]) -> None:
+    """Identical greedy continuations, or a divergence at a numerical tie.
+
+    Different kernels round differently.  When the top two logits are closer
+    than that rounding, either token is a correct greedy choice, so at the
+    first difference transformers' own logits must rank the two tokens
+    within 1e-2 of each other.
+    """
+    if got == want:
+        return
+    pairs = enumerate(zip(got, want, strict=False))
+    k = next((j for j, (a, b) in pairs if a != b), min(len(got), len(want)))
+    assert k < len(got) and k < len(want), f"one output ended early at token {k}"
+    with torch.no_grad():
+        logits = hf(torch.tensor([prompt + want[:k]])).logits[0, -1].float()
+    gap = (logits[want[k]] - logits[got[k]]).item()
+    print(f"greedy outputs diverge at token {k}: logit gap {gap:.2e}")
+    assert gap < 1e-2, f"diverged at token {k}: transformers prefers {want[k]} by {gap:.4f}"
