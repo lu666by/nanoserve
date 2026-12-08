@@ -1,0 +1,54 @@
+name: Release
+
+# Every push to main builds the distribution and checks it. Publishing a GitHub release (or running
+# this workflow by hand) uploads it to PyPI through trusted publishing: no token is stored anywhere.
+# Publishing is off until the repository variable PYPI_PUBLISH is "true", which you set once the
+# project's trusted publisher is configured on PyPI (workflow release.yml, environment pypi).
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: build & check the distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - name: The wheel installs and runs
+        run: |
+          python -m venv /tmp/wheel
+          /tmp/wheel/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/wheel/bin/pip install dist/*.whl
+          /tmp/wheel/bin/python -c "import nanoserve; print(nanoserve.__version__)"
+          /tmp/wheel/bin/nanoserve --help > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    name: publish to PyPI
+    needs: build
+    if: (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
