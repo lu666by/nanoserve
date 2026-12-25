@@ -37,6 +37,9 @@ wherever there is one.
   compared with `transformers`: tokenizer ids, rendered chat templates (with tool schemas too),
   logits, and greedy generations of 32 tokens. The models that support tools must answer a weather
   question with a call that parses.
+- **Installed as users do**: `transformers` holds `tokenizers` back, so one CI job installs nanoserve
+  without it and gets the newest version of everything. It runs the tests that need no reference and
+  asks a real model a question.
 
 ```bash
 pip install -e ".[dev]"

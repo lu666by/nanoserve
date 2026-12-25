@@ -63,6 +63,8 @@ replays it. Sampling is many times faster, and a bad request no longer takes the
 
 ### Fixed
 
+- `tokenizers` 1.0 (December 2026) has a new interface, and a new installation of 0.2.0 stops with an
+  `AttributeError` when it loads a model. Both versions work now.
 - Time to first token and latency, in `/metrics` and in `RequestOutput.metrics`, left out the time a
   request waited for the step that was running when it came in.
 - `chat_template.jinja`, `additional_chat_templates/` and a named `tool_use` template are

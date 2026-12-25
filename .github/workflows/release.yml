@@ -31,6 +31,8 @@ jobs:
           /tmp/wheel/bin/pip install dist/*.whl
           /tmp/wheel/bin/python -c "import nanoserve; print(nanoserve.__version__)"
           /tmp/wheel/bin/nanoserve demo -o /tmp/demo.html
+          /tmp/wheel/bin/nanoserve generate HuggingFaceTB/SmolLM2-135M-Instruct --chat \
+            --prompt "What is the capital of France?" --max-tokens 16 | grep Paris
       - uses: actions/upload-artifact@v4
         with:
           name: dist

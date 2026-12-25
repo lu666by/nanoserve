@@ -8,6 +8,8 @@ import pytest
 from nanoserve import SamplingParams, Tokenizer
 from nanoserve.tokenizer import IncrementalDetokenizer, render_chat_template
 
+from .conftest import DATA, build_tokenizer
+
 TEXTS = [
     "plain ascii text, with punctuation!",
     "你好，世界。这是一个测试。",
@@ -17,8 +19,15 @@ TEXTS = [
 
 
 @pytest.fixture(scope="module")
-def tok(qwen2):
-    return Tokenizer.from_pretrained(qwen2[0])
+def saved(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tokenizer")
+    build_tokenizer(path)
+    return path
+
+
+@pytest.fixture(scope="module")
+def tok(saved):
+    return Tokenizer.from_pretrained(saved)
 
 
 @pytest.mark.parametrize("text", TEXTS)
@@ -37,14 +46,8 @@ def test_incremental_detokenizer_is_lossless(tok, text):
 def test_metaspace_leading_spaces_survive():
     """SentencePiece-style decoders strip the first token's space; the window must not."""
     from tokenizers import Tokenizer as Rust
-    from tokenizers import decoders, models, pre_tokenizers, trainers
 
-    rust = Rust(models.BPE(unk_token="<unk>"))
-    rust.pre_tokenizer = pre_tokenizers.Metaspace()
-    rust.decoder = decoders.Metaspace()
-    trainer = trainers.BpeTrainer(vocab_size=200, special_tokens=["<unk>"], show_progress=False)
-    rust.train_from_iterator(["the cat sat on the mat with another cat"] * 10, trainer)
-    tok = Tokenizer(rust)
+    tok = Tokenizer(Rust.from_file(str(DATA / "metaspace.json")))
     prompt, completion = tok.encode("the cat"), tok.encode(" sat on the mat")
     detok = IncrementalDetokenizer(tok, prompt, SamplingParams())
     for token in completion:
@@ -105,12 +108,12 @@ def test_text_before_a_cut_character_is_kept():
 
 
 @pytest.fixture
-def checkpoint(qwen2, tmp_path):
+def checkpoint(saved, tmp_path):
     """Writes chat templates the ways checkpoints do; returns what each request would render."""
 
     def write(config=None, files=()):
         for name in ("tokenizer.json", "tokenizer_config.json"):
-            shutil.copy(qwen2[0] / name, tmp_path / name)
+            shutil.copy(saved / name, tmp_path / name)
         settings = json.loads((tmp_path / "tokenizer_config.json").read_text(encoding="utf-8"))
         settings["chat_template"] = config
         (tmp_path / "tokenizer_config.json").write_text(json.dumps(settings), encoding="utf-8")
@@ -146,10 +149,9 @@ NAMED = [
 def test_the_same_template_is_chosen_as_in_transformers(
     checkpoint, config, files, plain, with_tools
 ):
-    from transformers import AutoTokenizer
-
+    transformers = pytest.importorskip("transformers")
     path = checkpoint(config, files)
-    tok, ref = Tokenizer.from_pretrained(path), AutoTokenizer.from_pretrained(path)
+    tok, ref = Tokenizer.from_pretrained(path), transformers.AutoTokenizer.from_pretrained(path)
     messages = [{"role": "user", "content": "hi"}]
     tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
     for kwargs, expected in (({}, plain), ({"tools": tools}, with_tools)):

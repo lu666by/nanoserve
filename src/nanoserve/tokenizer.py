@@ -32,16 +32,16 @@ class Tokenizer:
         tool_template: str | None = None,
     ) -> None:
         """``tool_template`` replaces ``chat_template`` in requests that offer tools."""
-        self._tok = tokenizer
+        # Since tokenizers 1.0, a tokenizer is compiled before it encodes.
+        self._tok = tok = tokenizer.compile() if hasattr(tokenizer, "compile") else tokenizer
         config = config or {}
         self.bos_token = _token_text(config.get("bos_token"))
         self.eos_token = _token_text(config.get("eos_token"))
         self.chat_template = chat_template
         self.tool_template = tool_template
         self.eos_token_id = self.token_to_id(self.eos_token) if self.eos_token else None
-        self.special_ids = frozenset(
-            tid for tid, tok in self._tok.get_added_tokens_decoder().items() if tok.special
-        )
+        added = tok.added_tokens if hasattr(tok, "added_tokens") else tok.get_added_tokens_decoder()
+        self.special_ids = frozenset(tid for tid, token in added.items() if token.special)
 
     @classmethod
     def from_pretrained(cls, path: str | Path) -> Tokenizer:

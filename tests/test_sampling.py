@@ -32,10 +32,16 @@ def test_top_k_top_p_min_p():
     assert (min_p > 0).tolist() == [True, True, True, False, False]
 
 
-def one_row_at_a_time(logits: torch.Tensor, params: list[SamplingParams]) -> torch.Tensor:
-    """The textbook version: sort the whole vocabulary of every row."""
-    rows = []
-    for x, sp in zip(logits, params, strict=True):
+def one_row_at_a_time(
+    logits: torch.Tensor, params: list[SamplingParams]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The textbook version: sort the whole vocabulary of every row.
+
+    Also says which tokens are so close to the edge of the nucleus that it depends on how a CPU
+    rounds whether they are in it.
+    """
+    rows, edge = [], torch.zeros_like(logits, dtype=torch.bool)
+    for row, (x, sp) in enumerate(zip(logits, params, strict=True)):
         if sp.greedy:
             rows.append(torch.eye(len(x))[int(torch.argmax(x))])
             continue
@@ -45,12 +51,13 @@ def one_row_at_a_time(logits: torch.Tensor, params: list[SamplingParams]) -> tor
         if sp.top_p < 1:
             ranked, order = torch.sort(x, descending=True)
             p = torch.softmax(ranked, dim=-1)
-            drop = (p.cumsum(dim=-1) - p) >= sp.top_p
-            x = x.masked_fill(torch.zeros_like(drop).scatter(0, order, drop), float("-inf"))
+            above = p.cumsum(dim=-1) - p
+            x[order[above >= sp.top_p]] = float("-inf")
+            edge[row, order] = (above - sp.top_p).abs() < 1e-5
         p = torch.softmax(x, dim=-1)
         p = p.masked_fill(p < sp.min_p * p.max(), 0.0)
         rows.append(p / p.sum())
-    return torch.stack(rows)
+    return torch.stack(rows), edge
 
 
 @pytest.mark.parametrize("seed", range(12))
@@ -68,9 +75,9 @@ def test_a_mixed_batch_matches_processing_each_row_alone(seed):
     ]
     # from nearly uniform rows, whose nucleus is most of the vocabulary, to peaked ones
     logits = torch.randn(9, vocab, generator=g) * torch.linspace(0.01, 6, 9)[:, None]
-    torch.testing.assert_close(
-        logits_to_probs(logits, params), one_row_at_a_time(logits, params), atol=1e-6, rtol=1e-3
-    )
+    probs, (expected, edge) = logits_to_probs(logits, params), one_row_at_a_time(logits, params)
+    probs = probs.where(~edge, expected)
+    torch.testing.assert_close(probs, expected, atol=1e-6, rtol=1e-3)
 
 
 def test_a_nucleus_wider_than_the_head_is_exact():

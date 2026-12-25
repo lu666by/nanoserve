@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import shutil
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -18,8 +19,7 @@ import pytest
 import torch
 from aiohttp import web
 
-transformers = pytest.importorskip("transformers")
-
+DATA = Path(__file__).parent / "data"
 VOCAB = 320
 BASE = dict(
     vocab_size=VOCAB,
@@ -46,18 +46,11 @@ CHATML = (
     "{% endfor %}"
     "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
 )
-CORPUS = [
-    "The quick brown fox jumps over the lazy dog.",
-    "Paged attention stores the KV cache in fixed-size blocks.",
-    "Continuous batching lets requests join and leave at every step.",
-    "Speculative decoding drafts tokens with a small model and verifies them.",
-    "Hello, world! 你好，世界。Grüße aus Köln. 🚀✨",
-] * 20
 
 
 def build_hf_model(arch: str, seed: int = 0, **overrides):
     torch.manual_seed(seed)
-    t = transformers
+    t = pytest.importorskip("transformers")
     if arch == "llama":
         cfg = t.LlamaConfig(**{**BASE, "rope_scaling": LLAMA3_ROPE, **overrides})
         return t.LlamaForCausalLM(cfg).eval()
@@ -83,19 +76,12 @@ def build_hf_model(arch: str, seed: int = 0, **overrides):
 
 
 def build_tokenizer(path: Path) -> None:
-    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    """Byte-level BPE with three special tokens, all 256 bytes and 41 merges.
 
-    tok = Tokenizer(models.BPE())
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tok.decoder = decoders.ByteLevel()
-    trainer = trainers.BpeTrainer(
-        vocab_size=300,
-        special_tokens=["<|endoftext|>", "<|im_start|>", "<|im_end|>"],
-        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
-        show_progress=False,
-    )
-    tok.train_from_iterator(CORPUS, trainer)
-    tok.save(str(path / "tokenizer.json"))
+    ``tokenizers`` 0.22 trained and wrote the files in ``data``.  Since 1.0 the
+    library no longer trains, but it reads them like every checkpoint's.
+    """
+    shutil.copy(DATA / "byte_level.json", path / "tokenizer.json")
     config = {"bos_token": None, "eos_token": "<|im_end|>", "chat_template": CHATML}
     (path / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
 

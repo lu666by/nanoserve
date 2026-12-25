@@ -48,6 +48,27 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: pytest -q
 
+  plain:
+    name: installed as users do, without transformers
+    runs-on: ubuntu-latest
+    env:
+      HF_HUB_DISABLE_PROGRESS_BARS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install torch --index-url "$TORCH_INDEX"
+      # transformers holds tokenizers back, so no other job gets the newest version of it.
+      - run: pip install . pytest
+      - run: pytest -q
+      - name: Ask a real model
+        shell: bash
+        run: |
+          nanoserve generate HuggingFaceTB/SmolLM2-135M-Instruct --chat --max-tokens 16 \
+            --prompt "What is the capital of France?" | tee answer.txt
+          grep Paris answer.txt
+
   real-models:
     name: real checkpoints (parity + speculative decoding)
     runs-on: ubuntu-latest
