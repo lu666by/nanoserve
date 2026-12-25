@@ -29,6 +29,9 @@ pip install nanoserve
 nanoserve demo          # no model, no GPU, nothing to download: writes the page below
 ```
 
+You can also [**click through this page in your browser**](https://lu666by.github.io/nanoserve/), with a guided tour and nothing
+to install.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lu666by/nanoserve/main/docs/assets/demo-dark.webp">

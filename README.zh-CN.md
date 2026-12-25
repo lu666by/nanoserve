@@ -23,6 +23,8 @@ pip install nanoserve
 nanoserve demo          # 不要模型，不要显卡，不用下载：生成下面这个页面
 ```
 
+不想装，也可以[**在浏览器里直接点开这个页面**](https://lu666by.github.io/nanoserve/#lang=zh)，有导览一步步带着看。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lu666by/nanoserve/main/docs/assets/demo-zh-dark.webp">
