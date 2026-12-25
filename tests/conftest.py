@@ -7,11 +7,16 @@ reference implementation rather than against our own assumptions.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 import torch
+from aiohttp import web
 
 transformers = pytest.importorskip("transformers")
 
@@ -136,6 +141,34 @@ def draft_checkpoint(tmp_path_factory):
         num_key_value_heads=1,
     )
     return path
+
+
+@contextlib.contextmanager
+def running(app: web.Application) -> Iterator[str]:
+    """Serve an aiohttp app from a background thread; yields its base URL."""
+    loop = asyncio.new_event_loop()
+    runner = web.AppRunner(app, handler_cancellation=True)
+    ready = threading.Event()
+    port: list[int] = []
+
+    def run() -> None:
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(runner.setup())
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        loop.run_until_complete(site.start())
+        port.append(site._server.sockets[0].getsockname()[1])  # type: ignore[union-attr]
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert ready.wait(30)
+    try:
+        yield f"http://127.0.0.1:{port[0]}"
+    finally:
+        asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(30)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(30)
 
 
 def hf_greedy(model, prompt: list[int], max_new_tokens: int) -> list[int]:

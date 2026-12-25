@@ -96,6 +96,32 @@ def test_evicts_least_recently_used_tail_first():
     assert n == 4 and [b.block_id for b in hits] == table[:2]
 
 
+def test_blocks_without_a_cached_prefix_are_reused_first():
+    kv = KVCacheManager(num_blocks=6, block_size=4)
+    a = Seq("a", list(range(13)))  # three full blocks and one with a single token
+    admit(kv, a)
+    partial = kv.block_table("a")[3]
+    kv.free(a)
+    b = Seq("b", [50, 51])  # never fills a block
+    assert kv.allocate_slots(b, 2)
+    assert kv.block_table("b") == [partial]
+    kv.free(b)
+    assert kv.pool.allocate(3)[0].block_id == partial
+    assert kv.stats.evictions == 0  # partial, then the two that were never used
+    assert kv.get_computed_blocks(Seq("c", list(range(13))))[1] == 12
+
+
+def test_forgotten_prefixes_are_not_found_again():
+    kv = KVCacheManager(num_blocks=8, block_size=4)
+    a, b = Seq("a", list(range(9))), Seq("b", list(range(9)))
+    admit(kv, a)
+    kv.forget_prefixes()
+    assert kv.get_computed_blocks(b) == ([], 0)
+    kv.free(a)
+    admit(kv, b)
+    assert kv.get_computed_blocks(Seq("c", list(range(9))))[1] == 8  # and caching goes on
+
+
 def test_unreferenced_hits_count_against_capacity():
     kv = KVCacheManager(num_blocks=3, block_size=2)
     a = Seq("a", [1, 2, 3, 4])

@@ -24,7 +24,8 @@ class Request:
     params: SamplingParams
     generator: torch.Generator
     eos_token_ids: frozenset[int] = frozenset()
-    arrival_time: float = field(default_factory=time.monotonic)
+    # All times are perf_counter(): on Windows monotonic() may tick every 16 ms only.
+    arrival_time: float = field(default_factory=time.perf_counter)
 
     output_token_ids: list[int] = field(default_factory=list)
     status: RequestStatus = RequestStatus.WAITING
@@ -67,7 +68,7 @@ class Request:
 
     def append_token(self, token_id: int) -> None:
         if self.first_token_time is None:
-            self.first_token_time = time.monotonic()
+            self.first_token_time = time.perf_counter()
         self.output_token_ids.append(token_id)
         self._all_token_ids.append(token_id)
 
@@ -75,4 +76,4 @@ class Request:
         self.status = RequestStatus.FINISHED
         self.finish_reason = reason
         self.stop_reason = stop_reason
-        self.finish_time = time.monotonic()
+        self.finish_time = time.perf_counter()

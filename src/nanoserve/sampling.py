@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import torch
 from torch import Tensor
+
+#: How many of the most likely tokens to search for the nucleus at first.
+NUCLEUS_HEAD = 1024
+#: Dividing by less overflows float32, and the distribution is one-hot long before that.
+MIN_TEMPERATURE = 1e-30
 
 
 @dataclass
@@ -35,14 +41,16 @@ class SamplingParams:
             self.stop = [self.stop]
         if self.max_tokens < 1:
             raise ValueError("max_tokens must be at least 1")
-        if self.temperature < 0:
-            raise ValueError("temperature must be non-negative")
+        if not 0 <= self.temperature < math.inf:  # NaN fails this too
+            raise ValueError("temperature must be a finite, non-negative number")
         if not 0 < self.top_p <= 1:
             raise ValueError("top_p must be in (0, 1]")
         if self.top_k == 0 or self.top_k < -1:
             raise ValueError("top_k must be -1 (disabled) or a positive integer")
         if not 0 <= self.min_p <= 1:
             raise ValueError("min_p must be in [0, 1]")
+        if self.seed is not None and not -(2**63) <= self.seed < 2**63:
+            raise ValueError("seed must fit in a signed 64-bit integer")
         if any(not s for s in self.stop):
             raise ValueError("stop strings must be non-empty")
 
@@ -51,45 +59,94 @@ class SamplingParams:
         return self.temperature == 0
 
 
+def best_tokens(logits: Tensor) -> tuple[Tensor, Tensor]:
+    """The largest logit of each row and its index, both ``[rows, 1]``.
+
+    Every sampled token passes through here, so this is also where a model that
+    overflowed is caught: NaN logits do not crash anything by themselves, they
+    just turn into the same meaningless token over and over.
+    """
+    values, index = logits.max(dim=-1, keepdim=True)
+    if not bool(torch.isfinite(values).all()):
+        raise RuntimeError(
+            "the model produced NaN or infinite logits; "
+            "if it runs in float16, use bfloat16 or float32 instead"
+        )
+    return values, index
+
+
 def logits_to_probs(logits: Tensor, params: Sequence[SamplingParams]) -> Tensor:
-    """Apply temperature, top-k, top-p and min-p row by row; return probabilities.
+    """Apply temperature, top-k, top-p and min-p, each row with its own settings.
 
     Greedy rows become one-hot distributions on the argmax.  This keeps
     speculative rejection sampling uniform: with one-hot ``p`` and ``q`` it
     reduces exactly to "accept while the draft agrees with the target's argmax".
     """
     logits = logits.float()
-    probs = torch.empty_like(logits)
-    for row, sp in enumerate(params):
-        x = logits[row]
-        if sp.greedy:
-            probs[row].zero_()
-            probs[row, int(torch.argmax(x))] = 1.0
-            continue
-        x = x / sp.temperature
-        if 0 < sp.top_k < x.shape[-1]:
-            kth = torch.topk(x, sp.top_k).values[-1]
-            x = x.masked_fill(x < kth, float("-inf"))
-        if sp.top_p < 1.0:
-            sorted_x, order = torch.sort(x, descending=True)
-            sorted_p = torch.softmax(sorted_x, dim=-1)
-            # drop a token once the mass ranked *above* it already reaches top_p
-            drop = (sorted_p.cumsum(dim=-1) - sorted_p) >= sp.top_p
-            x = x.masked_fill(torch.zeros_like(drop).scatter(0, order, drop), float("-inf"))
-        p = torch.softmax(x, dim=-1)
-        if sp.min_p > 0:
-            p = p.masked_fill(p < sp.min_p * p.max(), 0.0)
-            p = p / p.sum()
-        probs[row] = p
+    best, argmax = best_tokens(logits)
+    if all(sp.greedy for sp in params):
+        return torch.zeros_like(logits).scatter_(1, argmax, 1.0)
+
+    def column(values: Sequence[float]) -> Tensor:
+        return torch.tensor(values, device=logits.device)[:, None]
+
+    # With the largest logit shifted to 0, no temperature can overflow.
+    x = (logits - best) / column([max(sp.temperature, MIN_TEMPERATURE) for sp in params])
+    vocab = x.shape[-1]
+    limits = [sp.top_k if 0 < sp.top_k < vocab else 0 for sp in params]
+    if any(limits):
+        kth = torch.topk(x, max(limits)).values.gather(1, column([max(k, 1) - 1 for k in limits]))
+        x = x.masked_fill((x < kth) & column([k > 0 for k in limits]), float("-inf"))
+    probs = torch.softmax(x, dim=-1)
+    if nucleus := [row for row, sp in enumerate(params) if sp.top_p < 1]:
+        probs[nucleus] = _nucleus(probs[nucleus], column([params[row].top_p for row in nucleus]))
+    if any(sp.min_p > 0 for sp in params):
+        floor = column([sp.min_p for sp in params]) * probs.amax(dim=-1, keepdim=True)
+        probs = probs.masked_fill(probs < floor, 0.0)
+    probs = probs / probs.sum(dim=-1, keepdim=True)
+    if greedy := [row for row, sp in enumerate(params) if sp.greedy]:
+        probs[greedy] = 0.0
+        probs[greedy, argmax[greedy, 0]] = 1.0
     return probs
 
 
+def _nucleus(probs: Tensor, top_p: Tensor, head: int = NUCLEUS_HEAD) -> Tensor:
+    """Zero every token whose more likely rivals already hold ``top_p`` of the mass.
+
+    The nucleus nearly always lies within the ``head`` most likely tokens, and
+    finding those is ten times faster than sorting a 150k-token vocabulary.
+    Only rows whose nucleus reaches past them have to look further.
+    """
+    top, order = torch.topk(probs, min(head, probs.shape[-1]))  # sorted, most likely first
+    above = top.cumsum(dim=-1) - top  # the mass ranked above each token
+    out = torch.zeros_like(probs).scatter_(1, order, top.masked_fill(above >= top_p, 0.0))
+    if top.shape[-1] < probs.shape[-1]:
+        wide = above[:, -1] < top_p[:, 0]  # even the last candidate belongs to the nucleus
+        if bool(wide.any()):
+            out[wide] = _nucleus(probs[wide], top_p[wide], head * 32)
+    return out
+
+
 def sample(probs: Tensor, generators: Sequence[torch.Generator]) -> list[int]:
-    """Draw one token per row, each row from its own generator."""
-    probs = probs.cpu()
-    return [
-        int(torch.multinomial(probs[row], 1, generator=gen)) for row, gen in enumerate(generators)
-    ]
+    """Draw one token per row, each row from its own generator.
+
+    Inverts the cumulative distribution at one uniform random number per row.
+    (``torch.multinomial`` draws a random number for every entry of the
+    vocabulary, which takes longer than all the rest of the sampler.)  The sums
+    are in float64 because in float32 the tail of a large vocabulary is lost to
+    rounding.  Rows need not be normalised.
+    """
+    if probs.device.type == "mps":  # has no float64
+        probs = probs.cpu()
+    cdf = probs.double().cumsum(dim=-1)
+    targets = []
+    for total, generator in zip(cdf[:, -1].tolist(), generators, strict=True):
+        u = float(torch.rand((), dtype=torch.float64, generator=generator))
+        # the product may round up to the total, which no cumulative mass exceeds
+        targets.append(min(u * total, math.nextafter(total, 0.0)))
+    column = torch.tensor(targets, dtype=torch.float64, device=cdf.device)[:, None]
+    # The first token whose cumulative mass exceeds the target: its own mass is positive.
+    return [int(t) for t in torch.searchsorted(cdf, column, right=True)[:, 0].tolist()]
 
 
 def rejection_sample(
@@ -110,19 +167,16 @@ def rejection_sample(
 
     Returns ``(tokens, num_accepted)``; ``tokens`` has ``num_accepted + 1`` items.
     """
-    q, p = draft_probs.cpu(), target_probs.cpu()
-    out: list[int] = []
-    for i, token in enumerate(draft_tokens):
-        p_x, q_x = float(p[i, token]), float(q[i, token])
-        u = float(torch.rand((), generator=generator))
-        if q_x > 0 and u * q_x < p_x:  # u < p/q without dividing
-            out.append(token)
+    q, p, k = draft_probs, target_probs, len(draft_tokens)
+    picked = torch.tensor(draft_tokens, dtype=torch.long, device=p.device)[:, None]
+    p_x = p[:k].gather(1, picked)[:, 0].tolist()
+    q_x = q.gather(1, picked)[:, 0].tolist()
+    for i in range(k):
+        u = float(torch.rand((), dtype=torch.float64, generator=generator))
+        if q_x[i] > 0 and u * q_x[i] < p_x[i]:  # u < p/q without dividing
             continue
         residual = torch.clamp(p[i] - q[i], min=0.0)
-        total = float(residual.sum())
         # residual mass is zero only when p == q, where rejection cannot happen
-        dist = residual / total if total > 0 else p[i]
-        out.append(int(torch.multinomial(dist, 1, generator=generator)))
-        return out, i
-    out.append(int(torch.multinomial(p[len(draft_tokens)], 1, generator=generator)))
-    return out, len(draft_tokens)
+        dist = residual if float(residual.sum()) > 0 else p[i]
+        return [*draft_tokens[:i], *sample(dist[None], [generator])], i
+    return [*draft_tokens, *sample(p[k : k + 1], [generator])], k

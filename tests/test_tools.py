@@ -5,17 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-import threading
 from typing import Any
 
 import pytest
-from aiohttp import web
 
 from nanoserve import EngineConfig, LLMEngine
 from nanoserve.engine import RequestOutput
 from nanoserve.hub import ALLOW_PATTERNS, is_repo_id, resolve_model
 from nanoserve.server import OpenAIServer
 from nanoserve.tools import ToolCallStream, parse_tool_calls
+
+from .conftest import running
 
 openai = pytest.importorskip("openai")
 
@@ -91,10 +91,17 @@ def test_unterminated_call_is_accepted_when_its_json_is_complete() -> None:
         '<tool_call>\n{"name": "get_weather", "argu',  # cut off by max_tokens
         '<tool_call>\n{"arguments": {}}\n</tool_call>',  # no function name
         '<tool_call>\n{"name": "f", "arguments": "{not json"}\n</tool_call>',
+        "<tool_call>\n[]\n</tool_call>",
     ],
 )
 def test_blocks_that_are_not_calls_stay_in_the_content(text: str) -> None:
     assert parse_tool_calls(text) == (text, [])
+
+
+@pytest.mark.parametrize("fields", ['"name": "now"', '"name": "now", "arguments": null'])
+def test_a_call_without_arguments_has_an_empty_object(fields: str) -> None:
+    (call,) = parse_tool_calls(f"<tool_call>{{{fields}}}</tool_call>")[1]
+    assert (call.name, call.arguments) == ("now", "{}")
 
 
 def _chunks(text: str, rng: random.Random) -> list[str]:
@@ -123,6 +130,22 @@ def test_streaming_text_without_calls_passes_through_unchanged(seed: int) -> Non
     rest, calls = stream.finish()
     assert (emitted + rest, calls) == (text, [])
     assert not emitted.endswith("<tool")  # held back until it was clearly not a call
+
+
+def test_streaming_resumes_after_invalid_tool_call_block() -> None:
+    stream = ToolCallStream()
+    emitted = stream.feed("before <tool_call>not json</tool_call>")
+    assert emitted == "before <tool_call>not json</tool_call>"
+    assert stream.feed(" after") == " after"
+    assert stream.finish() == ("", [])
+
+
+def test_streaming_strips_leading_whitespace_before_pure_tool_call() -> None:
+    stream = ToolCallStream()
+    emitted = stream.feed("\n  ") + stream.feed(CALL)
+    rest, calls = stream.finish()
+    assert emitted == "" and rest == ""
+    assert [c.name for c in calls] == ["get_weather"]
 
 
 # -- the chat endpoint ---------------------------------------------------------
@@ -160,29 +183,8 @@ def tool_server(qwen2):
     )
     engine.tokenizer.chat_template = HERMES
     scripted = ScriptedEngine(engine)
-    app = OpenAIServer(scripted, "tiny").app  # type: ignore[arg-type]
-    loop = asyncio.new_event_loop()
-    runner = web.AppRunner(app)
-    ready = threading.Event()
-    port: list[int] = []
-
-    def run() -> None:
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(runner.setup())
-        site = web.TCPSite(runner, "127.0.0.1", 0)
-        loop.run_until_complete(site.start())
-        port.append(site._server.sockets[0].getsockname()[1])  # type: ignore[union-attr]
-        ready.set()
-        loop.run_forever()
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    assert ready.wait(30)
-    client = openai.OpenAI(base_url=f"http://127.0.0.1:{port[0]}/v1", api_key="-", max_retries=0)
-    yield client, scripted
-    asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(30)
-    loop.call_soon_threadsafe(loop.stop)
-    thread.join(30)
+    with running(OpenAIServer(scripted, "tiny").app) as base:  # type: ignore[arg-type]
+        yield openai.OpenAI(base_url=base + "/v1", api_key="-", max_retries=0), scripted
 
 
 ASK = [{"role": "user", "content": "What's the weather in Paris?"}]
@@ -250,6 +252,44 @@ def test_tool_results_round_trip_through_the_template(tool_server) -> None:
     prompt = scripted.prompt()
     assert '"arguments": {"city": "Paris"}' in prompt  # a mapping, not a JSON string in a string
     assert "22 C, sunny" in prompt
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_parallel_tool_calls_can_be_switched_off(tool_server, stream) -> None:
+    client, scripted = tool_server
+    scripted.script = CALL + "\n" + CALL.replace("Paris", "Rome")
+
+    def cities(**extra) -> list[str]:
+        kw = dict(model="tiny", messages=ASK, tools=WEATHER, **extra)
+        if stream:
+            deltas = [c.choices[0].delta for c in client.chat.completions.create(stream=True, **kw)]
+            calls = [tc for d in deltas for tc in d.tool_calls or []]
+        else:
+            calls = client.chat.completions.create(**kw).choices[0].message.tool_calls
+        return [json.loads(c.function.arguments)["city"] for c in calls]
+
+    assert cities() == ["Paris", "Rome"]
+    assert cities(parallel_tool_calls=False) == ["Paris"]
+
+
+def test_chat_template_kwargs_reach_the_template(tool_server, monkeypatch) -> None:
+    client, scripted = tool_server
+    scripted.script = "ok"
+    monkeypatch.setattr(
+        scripted.engine.tokenizer, "chat_template", "{{ 'think' if enable_thinking else 'answer' }}"
+    )
+    for value, expected in ((True, "think"), (False, "answer")):
+        client.chat.completions.create(
+            model="tiny",
+            messages=ASK,
+            extra_body={"chat_template_kwargs": {"enable_thinking": value}},
+        )
+        assert scripted.prompt() == expected
+    for bad in ([], {"messages": []}):
+        with pytest.raises(openai.BadRequestError):
+            client.chat.completions.create(
+                model="tiny", messages=ASK, extra_body={"chat_template_kwargs": bad}
+            )
 
 
 def test_without_tools_the_text_is_returned_verbatim(tool_server) -> None:

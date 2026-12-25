@@ -27,15 +27,18 @@ from aiohttp import web
 from .engine import LLMEngine, RequestOutput
 from .sampling import SamplingParams
 from .tools import ToolCall, ToolCallStream, parse_tool_calls
+from .trace import to_html, to_json
 
 
 class AsyncEngine:
     """Drives an :class:`LLMEngine` from a thread; streams results to coroutines."""
 
+    failure: str | None = None  # why the engine thread died, if it did
+
     def __init__(self, engine: LLMEngine) -> None:
         self.engine = engine
         self._lock = threading.Lock()
-        self._inbox: list[tuple[str, list[int], SamplingParams]] = []
+        self._inbox: list[tuple[str, list[int], SamplingParams, float]] = []
         self._aborts: list[str] = []
         self._streams: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue[Any]]] = {}
         self._wake = threading.Event()
@@ -56,8 +59,11 @@ class AsyncEngine:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[Any] = asyncio.Queue()
         with self._lock:
+            if self.failure:
+                raise RuntimeError(self.failure)
             self._streams[request_id] = (loop, queue)
-            self._inbox.append((request_id, prompt_ids, params))
+            # The request may have to wait for a step to end before the engine sees it.
+            self._inbox.append((request_id, prompt_ids, params, time.perf_counter()))
         self._wake.set()
         done = False
         try:
@@ -90,18 +96,29 @@ class AsyncEngine:
                 loop.call_soon_threadsafe(queue.put_nowait, item)
 
     def _run(self) -> None:
+        try:
+            self._loop()
+        except BaseException as exc:  # a bug, but clients must not wait forever because of it
+            with self._lock:
+                self.failure = f"the engine stopped: {exc!r}"
+                waiting = list(self._streams)
+            for request_id in waiting:
+                self._deliver(request_id, RuntimeError(self.failure))
+            raise
+
+    def _loop(self) -> None:
         engine = self.engine
         while not self._stopped:
             with self._lock:
                 inbox, self._inbox = self._inbox, []
                 aborts, self._aborts = self._aborts, []
-            for request_id in aborts:
-                engine.abort_request(request_id)
-            for request_id, prompt_ids, params in inbox:
+            for request_id, prompt_ids, params, arrival in inbox:
                 try:
-                    engine.add_request(prompt_ids, params, request_id)
-                except ValueError as exc:
-                    self._deliver(request_id, exc)
+                    engine.add_request(prompt_ids, params, request_id, arrival)
+                except Exception as exc:
+                    self._deliver(request_id, RuntimeError(f"could not add the request: {exc}"))
+            for request_id in aborts:  # after the inbox: a request may be in both
+                engine.abort_request(request_id)
             if not engine.has_unfinished_requests():
                 self._wake.wait()
                 self._wake.clear()
@@ -133,13 +150,20 @@ def _error(
     return web.json_response(body, status=status)
 
 
+#: Parameters that would change the output if they were supported.  Ignoring one would
+#: quietly return something other than what the client asked for.
+UNSUPPORTED = (
+    "logprobs", "top_logprobs", "prompt_logprobs", "logit_bias", "echo", "suffix",
+    "guided_json", "guided_regex", "guided_choice", "guided_grammar", "structured_outputs",
+    "functions", "function_call", "min_tokens", "bad_words", "use_beam_search",
+)  # fmt: skip
+
+
 def _get(body: dict[str, Any], key: str, default: Any, kind: type | tuple[type, ...]) -> Any:
     value = body.get(key)
     if value is None:
         return default
-    if isinstance(value, bool) and kind is not bool:
-        raise BadRequest(f"{key} must be a number", key)
-    if not isinstance(value, kind):
+    if not isinstance(value, kind) or (isinstance(value, bool) and kind is not bool):
         raise BadRequest(f"invalid type for {key}", key)
     return value
 
@@ -148,23 +172,35 @@ def sampling_params(
     body: dict[str, Any], default_max_tokens: int, *, chat: bool = False
 ) -> tuple[SamplingParams, int]:
     """Translate OpenAI request fields into ``(SamplingParams, n)``."""
-    for key in ("presence_penalty", "frequency_penalty"):
+    for key in UNSUPPORTED if chat else (*UNSUPPORTED, "tools"):
         if body.get(key):
             raise BadRequest(f"{key} is not supported by nanoserve", key)
-    unsupported = ["logprobs", "top_logprobs", "echo", "best_of", "logit_bias", "suffix"]
-    if not chat:
-        unsupported.append("tools")
-    for key in unsupported:
-        if body.get(key):
+    neutral = {"presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1}
+    for key, value in neutral.items():
+        if body.get(key) not in (None, value):
             raise BadRequest(f"{key} is not supported by nanoserve", key)
+    if body.get("response_format") not in (None, {"type": "text"}):
+        raise BadRequest(
+            "response_format is not supported by nanoserve (it cannot force JSON)",
+            "response_format",
+        )
     n = _get(body, "n", 1, int)
     if not 1 <= n <= 16:
         raise BadRequest("n must be between 1 and 16", "n")
+    best_of = body.get("best_of")
+    if best_of is not None and (isinstance(best_of, bool) or best_of != 1 or n != 1):
+        raise BadRequest("best_of is not supported by nanoserve", "best_of")
+    stream_options = body.get("stream_options")
+    if stream_options is not None and not isinstance(stream_options, dict):
+        raise BadRequest("stream_options must be an object", "stream_options")
     stop = body.get("stop") or []
     if isinstance(stop, str):
         stop = [stop]
     if not isinstance(stop, list) or not all(isinstance(s, str) and s for s in stop):
         raise BadRequest("stop must be a string or a list of strings", "stop")
+    stop_token_ids = _get(body, "stop_token_ids", [], list)
+    if not all(isinstance(t, int) and not isinstance(t, bool) for t in stop_token_ids):
+        raise BadRequest("stop_token_ids must be a list of integers", "stop_token_ids")
     max_tokens = body.get("max_completion_tokens")
     if max_tokens is None:
         max_tokens = body.get("max_tokens")
@@ -181,12 +217,12 @@ def sampling_params(
             min_p=float(_get(body, "min_p", 0.0, (int, float))),
             seed=_get(body, "seed", None, int),
             stop=stop,
-            stop_token_ids=list(_get(body, "stop_token_ids", [], list)),
+            stop_token_ids=list(stop_token_ids),
             ignore_eos=bool(_get(body, "ignore_eos", False, bool)),
             skip_special_tokens=bool(_get(body, "skip_special_tokens", True, bool)),
             include_stop_str_in_output=bool(_get(body, "include_stop_str_in_output", False, bool)),
         )
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise BadRequest(str(exc)) from None
     return params, n
 
@@ -195,7 +231,8 @@ def _with_seed(params: SamplingParams, index: int) -> SamplingParams:
     """Choice ``index`` of a seeded request with ``n > 1`` gets its own seed."""
     if params.seed is None or index == 0:
         return params
-    return dataclasses.replace(params, seed=params.seed + index)
+    seed = (params.seed + index + 2**63) % 2**64 - 2**63  # wraps around like a 64-bit integer
+    return dataclasses.replace(params, seed=seed)
 
 
 # -- histograms for /metrics -------------------------------------------------
@@ -247,12 +284,16 @@ class OpenAIServer:
                 web.post("/v1/chat/completions", self.chat_completions),
             ]
         )
+        if self._engine.recorder is not None:
+            self.app.add_routes([web.get("/trace", self.trace), web.get("/trace.json", self.trace)])
 
     @property
     def _engine(self) -> LLMEngine:
         return self.engine.engine
 
     async def health(self, request: web.Request) -> web.Response:
+        if self.engine.failure:
+            return web.json_response({"status": self.engine.failure}, status=503)
         return web.json_response({"status": "ok"})
 
     async def models(self, request: web.Request) -> web.Response:
@@ -318,6 +359,17 @@ class OpenAIServer:
             ]
         lines += self.ttft.render() + self.latency.render()
         return web.Response(text="\n".join(lines) + "\n", content_type="text/plain")
+
+    async def trace(self, request: web.Request) -> web.Response:
+        """The latest steps: as a page that replays them, or as data."""
+        recorder = self._engine.recorder
+        if recorder is None:
+            raise web.HTTPNotFound
+        page = request.path == "/trace"
+        # Writing out thousands of steps takes a moment; streams must not wait for it.
+        text = await asyncio.to_thread(to_html if page else to_json, recorder.snapshot())
+        kind = "text/html" if page else "application/json"
+        return web.Response(text=text, content_type=kind, charset="utf-8")
 
     # -- shared machinery ---------------------------------------------------
 
@@ -408,7 +460,7 @@ class OpenAIServer:
     async def _body(self, request: web.Request) -> dict[str, Any]:
         try:
             body = await request.json()
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (ValueError, LookupError, RecursionError):  # bad JSON, encoding, charset, nesting
             raise BadRequest("the request body is not valid JSON") from None
         if not isinstance(body, dict):
             raise BadRequest("the request body must be a JSON object")
@@ -419,8 +471,11 @@ class OpenAIServer:
 
     def _prompts(self, prompt: Any) -> list[list[int]]:
         tokenizer = self._engine.tokenizer
-        single_ids = isinstance(prompt, list) and prompt and all(isinstance(t, int) for t in prompt)
-        if isinstance(prompt, str) or single_ids:
+
+        def token_ids(p: Any) -> bool:
+            return isinstance(p, list) and all(type(t) is int for t in p)  # a bool is no token
+
+        if isinstance(prompt, str) or (prompt and token_ids(prompt)):
             prompt = [prompt]
         if not isinstance(prompt, list) or not prompt:
             raise BadRequest("prompt must be a string, a list of strings, or token ids", "prompt")
@@ -429,8 +484,11 @@ class OpenAIServer:
             if isinstance(p, str):
                 if tokenizer is None:
                     raise BadRequest("this server has no tokenizer: send token ids", "prompt")
-                ids = tokenizer.encode(p)
-            elif isinstance(p, list) and all(isinstance(t, int) for t in p):
+                try:
+                    ids = tokenizer.encode(p)
+                except (TypeError, UnicodeError):  # JSON can spell half a surrogate pair
+                    raise BadRequest("the prompt is not valid Unicode", "prompt") from None
+            elif token_ids(p):
                 ids = list(p)
             else:
                 raise BadRequest("invalid prompt", "prompt")
@@ -553,9 +611,20 @@ class OpenAIServer:
             )
         return tools
 
+    @staticmethod
+    def _limit_calls(body: dict[str, Any], calls: list[ToolCall]) -> list[ToolCall]:
+        """The model writes as many calls as it likes; some clients handle one at a time."""
+        return calls[:1] if body.get("parallel_tool_calls") is False else calls
+
     def _chat_prompt(
         self, body: dict[str, Any], tools: list[dict[str, Any]] | None = None
     ) -> list[int]:
+        """Token ids of the rendered conversation.
+
+        ``chat_template_kwargs`` reach the template as variables, which is how clients
+        control it, e.g. ``{"enable_thinking": false}`` for Qwen3.
+        """
+        extra = _get(body, "chat_template_kwargs", {}, dict)
         tokenizer = self._engine.tokenizer
         if tokenizer is None or not tokenizer.chat_template:
             raise BadRequest("this model has no chat template; use /v1/completions")
@@ -576,7 +645,9 @@ class OpenAIServer:
                 message["tool_calls"] = [_template_tool_call(c) for c in m["tool_calls"]]
             normalized.append(message)
         try:
-            ids = tokenizer.encode_chat(normalized, add_generation_prompt=True, tools=tools)
+            ids = tokenizer.encode_chat(
+                normalized, **{"add_generation_prompt": True, "tools": tools, **extra}
+            )
         except Exception as exc:  # template errors come from user-supplied messages
             raise BadRequest(f"could not apply the chat template: {exc}", "messages") from None
         self._check_prompt(ids)
@@ -624,6 +695,7 @@ class OpenAIServer:
                     finish = out.finish_reason
                     if index in parsers:
                         rest, calls = parsers[index].finish()
+                        calls = self._limit_calls(body, calls)
                         if rest:
                             await self._sse(response, chunk(index, {"content": rest}, None))
                         if calls:
@@ -663,6 +735,7 @@ class OpenAIServer:
             finish = results[i].finish_reason
             if tools:
                 content, calls = parse_tool_calls(results[i].text)
+                calls = self._limit_calls(body, calls)
                 if calls:
                     message = _assistant_message(content, calls)
                     finish = _tool_finish(finish)

@@ -190,7 +190,7 @@ def load_model(
     cfg = ModelConfig.from_pretrained(path)
     with torch.device("meta"):
         model = CausalLM(cfg)
-    model = model.to_empty(device=device).to(dtype)
+    model = model.to(dtype).to_empty(device=device)  # this order never allocates float32 copies
     model.inv_freq = rope_inv_freq(cfg).to(device)
     files = sorted(glob.glob(str(path / "*.safetensors")))
     if not files:

@@ -14,11 +14,18 @@ queue, to be recomputed later.  Its blocks stay in the prefix cache until
 they are reused, so a preempted request often gets most of its work back for
 free.  The oldest request is never preempted for a younger one, which
 guarantees progress: a request that has the cache to itself always fits,
-because ``max_model_len`` is capped at the cache size.
+because ``max_model_len`` is capped at the cache size.  Draft tokens are
+never worth a preemption: a request that cannot get blocks for them decodes
+without them.
+
+Whenever the scheduler gives less than was asked for, it says why
+(:class:`Limit`), and a preemption names the request that needed the block.
+Nothing depends on that; it is there for the flight recorder (``trace.py``).
 """
 
 from __future__ import annotations
 
+import enum
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -26,17 +33,36 @@ from .block_manager import KVCacheManager
 from .request import Request, RequestStatus
 
 
+class Limit(enum.Enum):
+    """What kept a request from getting more, or from being admitted."""
+
+    BUDGET = "budget"  # max_num_batched_tokens are handed out
+    SEQS = "seqs"  # max_num_seqs requests are running
+    BLOCKS = "blocks"  # not enough free KV cache blocks
+    PREEMPTION = "preemption"  # nobody is admitted in a step that had to preempt
+    LENGTH = "length"  # so close to its own token limit that more drafts would overshoot
+
+
 @dataclass
 class ScheduledRequest:
     request: Request
     num_new_tokens: int  # tokens the target model computes this step
     num_spec_tokens: int = 0  # of which the last k are draft proposals
+    cut_by: Limit | None = None  # why there are not more of them
+
+
+@dataclass
+class Preemption:
+    victim: Request
+    needed_by: Request  # who needed a block; the victim itself if nobody younger was left
 
 
 @dataclass
 class SchedulerOutput:
     scheduled: list[ScheduledRequest] = field(default_factory=list)
-    preempted: list[Request] = field(default_factory=list)
+    preempted: list[Preemption] = field(default_factory=list)
+    evicted: list[int] = field(default_factory=list)  # cached blocks that were overwritten
+    held_back: Limit | None = None  # why the first request in the queue was not admitted
 
     @property
     def num_tokens(self) -> int:
@@ -98,6 +124,12 @@ class Scheduler:
         self.num_preemptions += 1
         self.waiting.appendleft(req)
 
+    def restart_all(self) -> None:
+        """After a failed step: nothing in the KV cache can be trusted, so recompute it all."""
+        while self.running:
+            self._preempt(self.running.pop())
+        self.kv.forget_prefixes()
+
     def schedule(self) -> SchedulerOutput:
         out = SchedulerOutput()
         budget = self.max_num_batched_tokens
@@ -106,33 +138,48 @@ class Scheduler:
         while i < len(self.running) and budget > 0:
             req = self.running[i]
             remaining = req.num_tokens - req.num_computed_tokens
-            spec = self._spec_budget(req) if remaining == 1 else 0
-            num_new = min(remaining + spec, budget)
+            spec, cut = 0, None
+            if remaining == 1:
+                spec = self._spec_budget(req)
+                cut = Limit.LENGTH if spec < self.num_spec_tokens else None
+            num_new = remaining + spec
+            if num_new > budget:
+                num_new, cut = budget, Limit.BUDGET
             spec = max(0, min(spec, num_new - 1))
             while not self.kv.allocate_slots(req, num_new):
+                if spec:  # give up the draft tokens before evicting anybody
+                    num_new, spec, cut = num_new - spec, 0, Limit.BLOCKS
+                    continue
                 victim = self.running.pop()
                 self._preempt(victim)
-                out.preempted.append(victim)
+                out.preempted.append(Preemption(victim, needed_by=req))
                 if victim is req:
                     break
             else:
-                out.scheduled.append(ScheduledRequest(req, num_new, spec))
+                self.kv.cache_blocks(req, req.num_computed_tokens + num_new - spec)
+                out.scheduled.append(ScheduledRequest(req, num_new, spec, cut))
                 budget -= num_new
                 i += 1
                 continue
             break  # the request itself was preempted: nothing smaller is left to try
 
-        # Admit new work only when nothing had to be evicted this step.
-        while (
-            not out.preempted
-            and self.waiting
-            and budget > 0
-            and len(self.running) < self.max_num_seqs
-        ):
+        while self.waiting:
+            if out.preempted:  # admit new work only when nobody had to give way
+                out.held_back = Limit.PREEMPTION
+                break
+            if budget == 0:
+                out.held_back = Limit.BUDGET
+                break
+            if len(self.running) >= self.max_num_seqs:
+                out.held_back = Limit.SEQS
+                break
             req = self.waiting[0]
             hits, num_hit = self.kv.get_computed_blocks(req)
-            num_new = min(req.num_tokens - num_hit, budget)
+            num_new, cut = req.num_tokens - num_hit, None
+            if num_new > budget:
+                num_new, cut = budget, Limit.BUDGET
             if not self.kv.allocate_slots(req, num_new, hits):
+                out.held_back = Limit.BLOCKS
                 break
             self.waiting.popleft()
             self.kv.record_admission(req.num_tokens, num_hit)
@@ -141,6 +188,8 @@ class Scheduler:
             if req.num_cached_tokens < 0:
                 req.num_cached_tokens = num_hit
             self.running.append(req)
-            out.scheduled.append(ScheduledRequest(req, num_new))
+            self.kv.cache_blocks(req, num_hit + num_new)  # the next in line may share them
+            out.scheduled.append(ScheduledRequest(req, num_new, cut_by=cut))
             budget -= num_new
+        out.evicted = self.kv.pool.take_evicted()
         return out

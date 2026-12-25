@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +37,31 @@ def _as_tuple(value: Any) -> tuple[int, ...]:
     if isinstance(value, int):
         return (value,)
     return tuple(int(v) for v in value)
+
+
+def _refuse_unsupported(d: dict[str, Any]) -> None:
+    """Refuse settings that would silently change what the model computes if ignored."""
+    if quantization := d.get("quantization_config"):
+        method = quantization.get("quant_method", "unknown method")
+        raise ValueError(
+            f"quantized checkpoints ({method}) are not supported; use the original weights"
+        )
+    activation = d.get("hidden_act", "silu")
+    if activation not in ("silu", "swish"):
+        raise ValueError(f"unsupported hidden_act {activation!r}; nanoserve supports 'silu'")
+    # Qwen2 and Qwen3 can restrict the layers from max_window_layers on to a sliding window.
+    # A window as long as the context restricts nothing.
+    window = d.get("sliding_window") if d.get("use_sliding_window") else None
+    kinds = d.get("layer_types") or [
+        "sliding_attention" if i >= int(d.get("max_window_layers", 28)) else "full_attention"
+        for i in range(int(d["num_hidden_layers"]))
+    ]
+    if (
+        window is not None
+        and window < int(d.get("max_position_embeddings", 4096))
+        and "sliding_attention" in kinds
+    ):
+        raise ValueError("sliding-window attention (use_sliding_window) is not supported")
 
 
 @dataclass(frozen=True)
@@ -77,6 +101,7 @@ class ModelConfig:
                 f"unsupported model_type {model_type!r}; "
                 f"nanoserve supports {SUPPORTED_ARCHITECTURES}"
             )
+        _refuse_unsupported(d)
         num_heads = int(d["num_attention_heads"])
         head_dim = d.get("head_dim") or int(d["hidden_size"]) // num_heads
         # transformers >= 5 stores rotary settings in `rope_parameters`;
@@ -133,7 +158,8 @@ class ModelConfig:
 class EngineConfig:
     """Knobs of the serving engine.
 
-    ``num_blocks=None`` sizes the paged KV cache from ``kv_cache_memory``.
+    ``num_blocks=None`` sizes the paged KV cache from ``kv_cache_memory``,
+    which covers the draft model's cache too when there is one.
     ``max_num_batched_tokens`` is the per-step token budget shared by
     prefill chunks and decodes (chunked prefill keeps long prompts from
     stalling running requests).
@@ -149,14 +175,35 @@ class EngineConfig:
     device: str = "cpu"
     dtype: str | torch.dtype = "float32"
     seed: int = 0
+    revision: str | None = None
     # speculative decoding
     draft_model: str | Path | None = None
-    num_speculative_tokens: int = 4
-    extra: dict[str, Any] = field(default_factory=dict)
+    draft_revision: str | None = None
+    num_speculative_tokens: int = 4  # 0 turns the draft model off
 
-    def resolve_num_blocks(self, model: ModelConfig) -> int:
+    def __post_init__(self) -> None:
+        minimum = {
+            "block_size": 1,
+            "num_blocks": 1,
+            "max_num_seqs": 1,
+            "max_num_batched_tokens": 1,
+            "max_model_len": 2,  # one prompt token and one generated token
+            "num_speculative_tokens": 0,
+        }
+        for name, low in minimum.items():
+            value = getattr(self, name)
+            if value is not None and value < low:
+                raise ValueError(f"{name} must be at least {low}, not {value}")
+
+    def resolve_num_blocks(self, model: ModelConfig, draft: ModelConfig | None = None) -> int:
         if self.num_blocks is not None:
             return self.num_blocks
         itemsize = torch.empty((), dtype=parse_dtype(self.dtype)).element_size()
-        per_block = model.kv_bytes_per_token * itemsize * self.block_size
-        return max(1, math.floor(self.kv_cache_memory / per_block))
+        per_token = model.kv_bytes_per_token + (draft.kv_bytes_per_token if draft else 0)
+        per_block = per_token * itemsize * self.block_size
+        if self.kv_cache_memory < per_block:
+            raise ValueError(
+                f"kv_cache_memory={self.kv_cache_memory:,} bytes is less than one block of "
+                f"{self.block_size} tokens ({per_block:,} bytes)"
+            )
+        return self.kv_cache_memory // per_block

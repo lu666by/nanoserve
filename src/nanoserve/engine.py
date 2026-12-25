@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import random
 import time
@@ -17,10 +18,11 @@ from .config import EngineConfig, parse_dtype
 from .hub import resolve_model
 from .model import CausalLM, load_model
 from .request import Request
-from .runner import ModelRunner
+from .runner import ModelRunner, StepResult
 from .sampling import SamplingParams
-from .scheduler import Scheduler
+from .scheduler import Scheduler, SchedulerOutput
 from .tokenizer import IncrementalDetokenizer, Tokenizer
+from .trace import Recorder
 
 
 @dataclass
@@ -56,20 +58,32 @@ class EngineStats:
 
 
 class LLMEngine:
+    """``draft_model`` may be a loaded model, a path or a Hub repo id; it overrides the config's."""
+
     def __init__(
         self,
         model: CausalLM,
         config: EngineConfig | None = None,
         *,
         tokenizer: Tokenizer | None = None,
-        draft_model: CausalLM | None = None,
+        draft_model: CausalLM | str | Path | None = None,
     ) -> None:
         self.config = config = config or EngineConfig()
         self.model = model
         self.model_config = mc = model.config
         self.tokenizer = tokenizer
         self.device = torch.device(config.device)
-        num_blocks = config.resolve_num_blocks(mc)
+        if draft_model is None:
+            draft_model = config.draft_model
+        if config.num_speculative_tokens == 0:
+            draft_model = None
+        if isinstance(draft_model, (str, Path)):
+            draft_model = load_model(
+                resolve_model(draft_model, config.draft_revision),
+                parse_dtype(config.dtype),
+                config.device,
+            )
+        num_blocks = config.resolve_num_blocks(mc, draft_model.config if draft_model else None)
         self.max_model_len = min(
             config.max_model_len or mc.max_position_embeddings, num_blocks * config.block_size
         )
@@ -93,23 +107,28 @@ class LLMEngine:
         self.requests: dict[str, Request] = {}
         self.detokenizers: dict[str, IncrementalDetokenizer] = {}
         self.stats = EngineStats()
+        self.recorder: Recorder | None = None
+        self._outputs: list[RequestOutput] = []  # not returned yet; outlives an interrupted step
         self._seeds = random.Random(config.seed)
         self._ids = itertools.count()
 
     @classmethod
-    def from_pretrained(cls, path: str | Path, config: EngineConfig | None = None) -> LLMEngine:
+    def from_pretrained(
+        cls,
+        path: str | Path,
+        config: EngineConfig | None = None,
+        *,
+        revision: str | None = None,
+        tokenizer: Tokenizer | None = None,
+        draft_model: CausalLM | str | Path | None = None,
+    ) -> LLMEngine:
         """Load a checkpoint directory or a Hugging Face Hub repo id (downloaded once)."""
         config = config or EngineConfig()
-        path = resolve_model(path)
-        dtype = parse_dtype(config.dtype)
-        model = load_model(path, dtype, config.device)
-        tokenizer = Tokenizer.from_pretrained(path) if (path / "tokenizer.json").exists() else None
-        draft = (
-            load_model(resolve_model(config.draft_model), dtype, config.device)
-            if config.draft_model
-            else None
-        )
-        return cls(model, config, tokenizer=tokenizer, draft_model=draft)
+        path = resolve_model(path, revision if revision is not None else config.revision)
+        model = load_model(path, parse_dtype(config.dtype), config.device)
+        if tokenizer is None and (path / "tokenizer.json").exists():
+            tokenizer = Tokenizer.from_pretrained(path)
+        return cls(model, config, tokenizer=tokenizer, draft_model=draft_model)
 
     # -- requests ---------------------------------------------------------
 
@@ -118,7 +137,9 @@ class LLMEngine:
         prompt: str | Sequence[int],
         params: SamplingParams | None = None,
         request_id: str | None = None,
+        arrival_time: float | None = None,
     ) -> str:
+        """Queue a request; ``arrival_time`` (``perf_counter``) is when it came in, if not now."""
         params = params or SamplingParams()
         if isinstance(prompt, str):
             if self.tokenizer is None:
@@ -145,12 +166,16 @@ class LLMEngine:
         if self.tokenizer is not None and self.tokenizer.eos_token_id is not None:
             eos.add(self.tokenizer.eos_token_id)
         req = Request(request_id, token_ids, params, generator, frozenset(eos))
+        if arrival_time is not None:
+            req.arrival_time = arrival_time
         self.requests[request_id] = req
         if self.tokenizer is not None:
             self.detokenizers[request_id] = IncrementalDetokenizer(
                 self.tokenizer, token_ids, params
             )
         self.scheduler.add(req)
+        if self.recorder is not None:
+            self.recorder.arrived(req)
         return request_id
 
     def abort_request(self, request_id: str) -> None:
@@ -160,25 +185,51 @@ class LLMEngine:
         self.scheduler.remove(req)
         self.detokenizers.pop(request_id, None)
         req.finish("abort")
+        if self.recorder is not None:
+            self.recorder.aborted(req)
 
     def has_unfinished_requests(self) -> bool:
         return self.scheduler.has_unfinished()
 
+    def record(self, max_steps: int = 4000, title: str = "") -> Recorder:
+        """Write down every step from now on (``trace.py``); ``engine.recorder = None`` stops it."""
+        self.recorder = Recorder(self, max_steps, title)
+        return self.recorder
+
     # -- the loop ---------------------------------------------------------
 
     def step(self) -> list[RequestOutput]:
-        sched = self.scheduler.schedule()
+        """Schedule a batch, run it, and report what its requests got."""
+        if self.recorder is None:
+            return self._run(self.scheduler.schedule())
+        with self.recorder.step():
+            sched = self.scheduler.schedule()
+            self.recorder.scheduled(sched)
+            return self._run(sched)
+
+    def _run(self, sched: SchedulerOutput) -> list[RequestOutput]:
         if not sched.scheduled:
             if self.scheduler.waiting and not self.scheduler.running:
                 raise RuntimeError("cannot schedule any request: the KV cache is too small")
             return []
-        results = self.runner.execute(sched)
+        try:
+            return self._collect(sched, self.runner.execute(sched))
+        except BaseException:  # wherever it stopped, Ctrl+C included: recompute, do not guess
+            self.scheduler.restart_all()
+            raise
+
+    def _collect(
+        self, sched: SchedulerOutput, results: dict[str, StepResult]
+    ) -> list[RequestOutput]:
+        """File the sampled tokens: append, stop, cache full blocks, let finished requests go."""
         self.stats.steps += 1
-        outputs = []
         for s in sched.scheduled:
             req = s.request
             result = results[req.request_id]
             n = req.num_tokens
+            start = req.num_computed_tokens
+            real_new = s.num_new_tokens - s.num_spec_tokens
+            self.stats.prompt_tokens += max(0, min(start + real_new, req.num_prompt_tokens) - start)
             if s.num_spec_tokens:
                 assert result.num_accepted is not None
                 m = result.num_accepted
@@ -190,10 +241,7 @@ class LLMEngine:
                 self.stats.spec_accepted += m
                 self.stats.spec_steps += 1
             else:
-                if n - req.num_computed_tokens > 1:  # a prompt chunk (or a recompute)
-                    self.stats.prompt_tokens += s.num_new_tokens
-                req.num_computed_tokens += s.num_new_tokens
-                req.draft_num_computed = req.num_computed_tokens
+                req.num_computed_tokens = req.draft_num_computed = start + s.num_new_tokens
             new_tokens = self._append(req, result.tokens)
             valid = (
                 min(req.num_computed_tokens, req.draft_num_computed)
@@ -206,7 +254,8 @@ class LLMEngine:
                 self.requests.pop(req.request_id, None)
                 self.stats.finished_requests += 1
             if new_tokens or req.finished:
-                outputs.append(self._output(req, new_tokens))
+                self._outputs.append(self._output(req, new_tokens))
+        outputs, self._outputs = self._outputs, []
         return outputs
 
     def _append(self, req: Request, tokens: Sequence[int]) -> list[int]:
@@ -276,7 +325,10 @@ class LLMEngine:
 
 
 class LLM:
-    """Offline batch generation: hand over all prompts, get all completions back."""
+    """Offline batch generation: hand over all prompts, get all completions back.
+
+    Further keyword arguments are :class:`EngineConfig` fields; they override ``config``.
+    """
 
     def __init__(
         self,
@@ -284,12 +336,14 @@ class LLM:
         config: EngineConfig | None = None,
         *,
         tokenizer: Tokenizer | None = None,
-        draft_model: CausalLM | None = None,
+        draft_model: CausalLM | str | Path | None = None,
         **kwargs: Any,
     ) -> None:
-        config = config or EngineConfig(**kwargs)
+        config = dataclasses.replace(config or EngineConfig(), **kwargs)
         if isinstance(model, (str, Path)):
-            self.engine = LLMEngine.from_pretrained(model, config)
+            self.engine = LLMEngine.from_pretrained(
+                model, config, tokenizer=tokenizer, draft_model=draft_model
+            )
         else:
             self.engine = LLMEngine(model, config, tokenizer=tokenizer, draft_model=draft_model)
 
@@ -307,12 +361,19 @@ class LLM:
             params = [params or SamplingParams()] * len(batch)
         if len(params) != len(batch):
             raise ValueError("need one SamplingParams per prompt")
-        ids = [self.engine.add_request(p, sp) for p, sp in zip(batch, params, strict=True)]
+        ids: list[str] = []
         final: dict[str, RequestOutput] = {}
-        while self.engine.has_unfinished_requests():
-            for out in self.engine.step():
-                if out.finished:
-                    final[out.request_id] = out
+        try:
+            for prompt, sp in zip(batch, params, strict=True):
+                ids.append(self.engine.add_request(prompt, sp))
+            while self.engine.has_unfinished_requests():
+                for out in self.engine.step():
+                    if out.finished:
+                        final[out.request_id] = out
+        except BaseException:  # a bad prompt, Ctrl+C: leave nothing behind for the next call
+            for request_id in ids:
+                self.engine.abort_request(request_id)
+            raise
         return [final[i] for i in ids]
 
     def chat(

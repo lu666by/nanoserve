@@ -28,7 +28,7 @@ from .attention import BatchEntry, build_batch
 from .block_manager import KVCacheManager
 from .model import CausalLM, KVCache
 from .request import Request
-from .sampling import logits_to_probs, rejection_sample, sample
+from .sampling import best_tokens, logits_to_probs, rejection_sample, sample
 from .scheduler import SchedulerOutput
 
 
@@ -73,6 +73,9 @@ class ModelRunner:
     ) -> list[Tensor]:
         """Run one flat batch; return the logits requested for each entry."""
         input_ids, positions, meta = build_batch(entries, self.block_size, self.device)
+        if model.config.vocab_size < self.vocab_size:
+            # A token the draft does not know: any id will do, the target decides anyway.
+            input_ids = input_ids.clamp(max=model.config.vocab_size - 1)
         hidden = model(input_ids, positions, meta, caches)
         index: list[int] = []
         offset = 0
@@ -130,7 +133,7 @@ class ModelRunner:
 
     def _sample(self, logits: Tensor, reqs: Sequence[Request]) -> list[int]:
         if all(r.params.greedy for r in reqs):
-            return [int(t) for t in torch.argmax(logits, dim=-1).tolist()]
+            return [int(t) for t in best_tokens(logits)[1][:, 0].tolist()]
         probs = logits_to_probs(logits, [r.params for r in reqs])
         return sample(probs, [r.generator for r in reqs])
 

@@ -16,6 +16,7 @@ import torch
 
 from nanoserve import LLM, EngineConfig, SamplingParams, load_model
 from nanoserve.engine import EngineStats
+from nanoserve.hub import resolve_model
 from nanoserve.tokenizer import Tokenizer
 
 PROMPTS = [
@@ -54,9 +55,11 @@ def main() -> None:
     ap.add_argument("--batch", type=int, nargs="+", default=[1], help="max_num_seqs values")
     args = ap.parse_args()
 
-    tok = Tokenizer.from_pretrained(args.target)
-    target = load_model(args.target, torch.float32, "cpu")
-    draft = load_model(args.draft, torch.float32, "cpu")
+    target_path = resolve_model(args.target)
+    draft_path = resolve_model(args.draft)
+    tok = Tokenizer.from_pretrained(target_path)
+    target = load_model(target_path, torch.float32, "cpu")
+    draft = load_model(draft_path, torch.float32, "cpu")
     prompts = [tok.encode_chat([{"role": "user", "content": p}]) for p in PROMPTS]
     print(
         f"target `{args.target}`, draft `{args.draft}`, {len(prompts)} chat prompts, "

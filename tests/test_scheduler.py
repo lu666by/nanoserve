@@ -8,10 +8,10 @@ from nanoserve.sampling import SamplingParams
 from nanoserve.scheduler import Scheduler
 
 
-def make_request(rid: str, prompt_len: int, max_tokens: int = 100) -> Request:
+def make_request(rid: str, prompt_len: int, max_tokens: int = 100, first: int = 1) -> Request:
     return Request(
         rid,
-        list(range(1, prompt_len + 1)),
+        list(range(first, first + prompt_len)),
         SamplingParams(max_tokens=max_tokens),
         torch.Generator(),
     )
@@ -43,7 +43,7 @@ def make_scheduler(num_blocks=64, block_size=4, budget=32, max_seqs=8, spec=0, m
 def test_long_prompt_is_chunked_while_others_decode():
     sched = make_scheduler(budget=16)
     sched.add(make_request("short", 4))
-    sched.add(make_request("long", 40))
+    sched.add(make_request("long", 40, first=100))  # nothing to share with "short"
     assert run_step(sched) == {"short": 4, "long": 12}
     # "short" now decodes one token per step while "long" keeps prefilling.
     assert run_step(sched) == {"short": 1, "long": 15}
@@ -91,6 +91,31 @@ def test_preempted_request_gets_its_prefix_back_from_the_cache():
     run_step(sched)
     assert young.status.value == "running"
     assert sched.kv.stats.hits > 0  # readmitted from cached blocks
+
+
+def test_draft_tokens_are_given_up_before_a_request_is_preempted():
+    # Two prompts of 2 blocks; decoding takes a third block each, and that is all there is.
+    sched = make_scheduler(num_blocks=6, block_size=4, spec=4)
+    old, young = make_request("old", 8), make_request("young", 8)
+    sched.add(old)
+    sched.add(young)
+    run_step(sched)
+    out = sched.schedule()  # 1 + 4 tokens would need a fourth block
+    assert [(s.request.request_id, s.num_new_tokens, s.num_spec_tokens) for s in out.scheduled] == [
+        ("old", 5, 4),
+        ("young", 1, 0),
+    ]
+    assert not out.preempted and sched.num_preemptions == 0
+
+
+def test_requests_admitted_together_share_their_prefix():
+    sched = make_scheduler(budget=64)
+    for i in range(3):
+        sched.add(make_request(f"r{i}", 13))
+    # Three full blocks are computed once; the rest only compute what follows them.
+    assert run_step(sched) == {"r0": 13, "r1": 1, "r2": 1}
+    tables = [sched.kv.block_table(f"r{i}")[:3] for i in range(3)]
+    assert tables[0] == tables[1] == tables[2]
 
 
 def test_spec_tokens_are_capped_by_limits():

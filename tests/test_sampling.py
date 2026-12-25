@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import random
+
 import pytest
 import torch
 
-from nanoserve.sampling import SamplingParams, logits_to_probs, rejection_sample, sample
+from nanoserve.sampling import (
+    NUCLEUS_HEAD,
+    SamplingParams,
+    logits_to_probs,
+    rejection_sample,
+    sample,
+)
 
 
 def test_greedy_is_one_hot():
@@ -22,6 +30,94 @@ def test_top_k_top_p_min_p():
     torch.testing.assert_close(top_p[:3], torch.tensor([0.5, 0.2, 0.15]) / 0.85)
     min_p = logits_to_probs(logits, [SamplingParams(min_p=0.25)])[0]  # keep p >= 0.125
     assert (min_p > 0).tolist() == [True, True, True, False, False]
+
+
+def one_row_at_a_time(logits: torch.Tensor, params: list[SamplingParams]) -> torch.Tensor:
+    """The textbook version: sort the whole vocabulary of every row."""
+    rows = []
+    for x, sp in zip(logits, params, strict=True):
+        if sp.greedy:
+            rows.append(torch.eye(len(x))[int(torch.argmax(x))])
+            continue
+        x = x / sp.temperature
+        if 0 < sp.top_k < len(x):
+            x = x.masked_fill(x < torch.topk(x, sp.top_k).values[-1], float("-inf"))
+        if sp.top_p < 1:
+            ranked, order = torch.sort(x, descending=True)
+            p = torch.softmax(ranked, dim=-1)
+            drop = (p.cumsum(dim=-1) - p) >= sp.top_p
+            x = x.masked_fill(torch.zeros_like(drop).scatter(0, order, drop), float("-inf"))
+        p = torch.softmax(x, dim=-1)
+        p = p.masked_fill(p < sp.min_p * p.max(), 0.0)
+        rows.append(p / p.sum())
+    return torch.stack(rows)
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_a_mixed_batch_matches_processing_each_row_alone(seed):
+    rng, g = random.Random(seed), torch.Generator().manual_seed(seed)
+    vocab = rng.choice([7, 300, 5 * NUCLEUS_HEAD])
+    params = [
+        SamplingParams(
+            temperature=rng.choice([0, 0.3, 1.0, 1.7]),
+            top_k=rng.choice([-1, 1, 5, 50, vocab, 10**9]),
+            top_p=rng.choice([1.0, 0.2, 0.9, 0.999]),
+            min_p=rng.choice([0.0, 0.0, 0.05, 1.0]),
+        )
+        for _ in range(9)
+    ]
+    # from nearly uniform rows, whose nucleus is most of the vocabulary, to peaked ones
+    logits = torch.randn(9, vocab, generator=g) * torch.linspace(0.01, 6, 9)[:, None]
+    torch.testing.assert_close(
+        logits_to_probs(logits, params), one_row_at_a_time(logits, params), atol=1e-6, rtol=1e-3
+    )
+
+
+def test_a_nucleus_wider_than_the_head_is_exact():
+    vocab = 40 * NUCLEUS_HEAD  # wider than one widening step, too
+    probs = logits_to_probs(torch.zeros(2, vocab), [SamplingParams(top_p=p) for p in (0.5, 0.95)])
+    kept = (probs > 0).sum(dim=-1).tolist()
+    assert kept == pytest.approx([0.5 * vocab, 0.95 * vocab], rel=1e-3)
+    torch.testing.assert_close(probs.sum(dim=-1), torch.ones(2))
+
+
+@pytest.mark.parametrize("temperature", [1e-300, 1e-40, 1e-8, 1e30])
+def test_extreme_temperatures_stay_finite(temperature):
+    logits = torch.tensor([[-90.0, 80.0, 79.9]])
+    probs = logits_to_probs(logits, [SamplingParams(temperature=temperature)])[0]
+    expected = [1 / 3, 1 / 3, 1 / 3] if temperature > 1 else [0.0, 1.0, 0.0]
+    torch.testing.assert_close(probs, torch.tensor(expected))
+
+
+def test_greedy_ties_go_to_the_first_token_in_any_batch():
+    logits = torch.tensor([[1.0, 5.0, 5.0, 5.0]] * 2)  # bfloat16 logits tie all the time
+    greedy, warm = SamplingParams(temperature=0), SamplingParams()
+    assert logits_to_probs(logits, [greedy, greedy])[0].tolist() == [0, 1, 0, 0]
+    assert logits_to_probs(logits, [warm, greedy])[1].tolist() == [0, 1, 0, 0]
+
+
+@pytest.mark.parametrize("temperature", [0, 1.0])
+def test_a_model_that_overflowed_is_reported(temperature):
+    logits = torch.tensor([[1.0, 2.0], [float("nan"), 1.0]])
+    with pytest.raises(RuntimeError, match="float16"):
+        logits_to_probs(logits, [SamplingParams(temperature=temperature)] * 2)
+
+
+def test_samples_follow_the_distribution():
+    g = torch.Generator().manual_seed(0)
+    probs = torch.tensor([0.0, 0.5, 0.0, 0.3, 0.2, 0.0])
+    n = 40000
+    counts = torch.bincount(torch.tensor(sample(probs.expand(n, -1), [g] * n)), minlength=6)
+    assert counts[[0, 2, 5]].tolist() == [0, 0, 0]
+    torch.testing.assert_close(counts / n, probs, atol=4 * (0.25 / n) ** 0.5, rtol=0)
+
+
+@pytest.mark.parametrize(("u", "token"), [(0.0, 1), (1 - 2**-53, 3)])
+def test_the_ends_of_the_unit_interval_pick_possible_tokens(monkeypatch, u, token):
+    monkeypatch.setattr(torch, "rand", lambda *a, **k: torch.tensor(u, dtype=torch.float64))
+    for total in (1.0, 1.0000001, 0.3, 7.0):
+        probs = torch.tensor([[0.0, 0.25, 0.5, 0.25, 0.0]]) * total
+        assert sample(probs, [torch.Generator()]) == [token]
 
 
 def test_temperature_sharpens():
@@ -47,6 +143,10 @@ def test_seeded_generators_are_independent_of_batch():
     [
         dict(max_tokens=0),
         dict(temperature=-1),
+        dict(temperature=float("nan")),
+        dict(temperature=float("inf")),
+        dict(seed=2**63),
+        dict(seed=-(2**63) - 1),
         dict(top_p=0),
         dict(top_k=0),
         dict(min_p=2),
@@ -67,8 +167,7 @@ def test_rejection_sampling_preserves_the_target_distribution():
     first = torch.zeros(vocab)
     second = torch.zeros(vocab)
     accepted = 0
-    for _ in range(trials):
-        drafts = [int(torch.multinomial(q[i], 1, generator=g)) for i in range(2)]
+    for drafts in torch.multinomial(q, trials, replacement=True, generator=g).T.tolist():
         tokens, n = rejection_sample(drafts, q, p, g)
         first[tokens[0]] += 1
         accepted += n

@@ -7,6 +7,7 @@ needs neither ``transformers`` nor a Python tokenizer class.
 
 from __future__ import annotations
 
+import functools
 import json
 from collections.abc import Sequence
 from datetime import datetime
@@ -24,13 +25,19 @@ def _token_text(value: Any) -> str | None:
 
 class Tokenizer:
     def __init__(
-        self, tokenizer: Any, config: dict[str, Any] | None = None, chat_template: str | None = None
+        self,
+        tokenizer: Any,
+        config: dict[str, Any] | None = None,
+        chat_template: str | None = None,
+        tool_template: str | None = None,
     ) -> None:
+        """``tool_template`` replaces ``chat_template`` in requests that offer tools."""
         self._tok = tokenizer
         config = config or {}
         self.bos_token = _token_text(config.get("bos_token"))
         self.eos_token = _token_text(config.get("eos_token"))
         self.chat_template = chat_template
+        self.tool_template = tool_template
         self.eos_token_id = self.token_to_id(self.eos_token) if self.eos_token else None
         self.special_ids = frozenset(
             tid for tid, tok in self._tok.get_added_tokens_decoder().items() if tok.special
@@ -44,14 +51,9 @@ class Tokenizer:
         tok = RustTokenizer.from_file(str(path / "tokenizer.json"))
         config_path = path / "tokenizer_config.json"
         config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-        template = config.get("chat_template")
-        if isinstance(template, list):  # named templates: use the default one
-            named = {t["name"]: t["template"] for t in template}
-            template = named.get("default") or next(iter(named.values()), None)
-        jinja_path = path / "chat_template.jinja"
-        if template is None and jinja_path.exists():
-            template = jinja_path.read_text(encoding="utf-8")
-        return cls(tok, config, template)
+        templates = _chat_templates(path, config)
+        default = templates.get("default") or next(iter(templates.values()), None)
+        return cls(tok, config, default, templates.get("tool_use"))
 
     @property
     def vocab_size(self) -> int:
@@ -74,10 +76,13 @@ class Tokenizer:
         tools: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> str:
-        if not self.chat_template:
+        template = self.chat_template
+        if tools is not None and self.tool_template:
+            template = self.tool_template
+        if not template:
             raise ValueError("this tokenizer has no chat template")
         return render_chat_template(
-            self.chat_template,
+            template,
             messages,
             add_generation_prompt=add_generation_prompt,
             bos_token=self.bos_token or "",
@@ -91,8 +96,30 @@ class Tokenizer:
         return self.encode(self.apply_chat_template(messages, **kwargs), add_special_tokens=False)
 
 
+def _chat_templates(path: Path, config: dict[str, Any]) -> dict[str, str]:
+    """A checkpoint's chat templates by name, with the precedence ``transformers`` uses.
+
+    ``chat_template.jinja`` and ``additional_chat_templates/*.jinja`` win over
+    ``tokenizer_config.json``, which holds one template or a list of named ones.
+    """
+    files = {p.stem: p for p in sorted((path / "additional_chat_templates").glob("*.jinja"))}
+    if (path / "chat_template.jinja").exists():
+        files["default"] = path / "chat_template.jinja"
+    if files:
+        return {name: file.read_text(encoding="utf-8") for name, file in files.items()}
+    template = config.get("chat_template")
+    if isinstance(template, list):
+        return {t["name"]: t["template"] for t in template}
+    return {"default": template} if template else {}
+
+
 def render_chat_template(template: str, messages: Sequence[dict[str, Any]], **context: Any) -> str:
     """Render a Hugging Face chat template with a ``transformers``-compatible environment."""
+    return str(_compile_template(template).render(messages=list(messages), **context))
+
+
+@functools.lru_cache(maxsize=8)  # compiling one takes longer than rendering it a hundred times
+def _compile_template(template: str) -> Any:
     from jinja2 import TemplateError
     from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -120,7 +147,7 @@ def render_chat_template(template: str, messages: Sequence[dict[str, Any]], **co
     env.filters["tojson"] = tojson
     env.globals["raise_exception"] = raise_exception
     env.globals["strftime_now"] = lambda fmt: datetime.now().strftime(fmt)
-    return env.from_string(template).render(messages=list(messages), **context)
+    return env.from_string(template)
 
 
 class IncrementalDetokenizer:
@@ -157,9 +184,14 @@ class IncrementalDetokenizer:
     def push(self, token_id: int) -> str | None:
         """Add one token; return the stop string it completed, if any."""
         self.ids.append(token_id)
+        return self._decode_new()
+
+    def _decode_new(self, last: bool = False) -> str | None:
         decode = self.tokenizer.decode
         prefix = decode(self.ids[self.prefix_offset : self.read_offset], self.skip_special)
         full = decode(self.ids[self.prefix_offset :], self.skip_special)
+        if last:  # nothing will complete the final character: keep what comes before it
+            full = full.rstrip("�")
         if len(full) <= len(prefix) or full.endswith("�"):
             return None  # nothing printable yet
         before = len(self.text)
@@ -177,6 +209,8 @@ class IncrementalDetokenizer:
 
     def take(self, finished: bool) -> str:
         """Text produced since the last call that is safe to send."""
+        if finished:
+            self._decode_new(last=True)
         end = len(self.text) if finished else max(self.emitted, len(self.text) - self.holdback)
         delta = self.text[self.emitted : end]
         self.emitted = end

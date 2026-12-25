@@ -12,6 +12,8 @@ recomputing them.
 The free queue is an LRU: blocks are evicted from the front, released blocks
 join at the back, and a request releases its blocks tail first, so the end
 of a sequence is evicted before the prefix that other requests may share.
+Released blocks that hold no cached prefix go to the front: reusing them
+costs nothing.
 """
 
 from __future__ import annotations
@@ -75,6 +77,7 @@ class BlockPool:
         self.free: OrderedDict[int, Block] = OrderedDict((b.block_id, b) for b in self.blocks)
         self.cached: dict[bytes, Block] = {}
         self.stats = PrefixCacheStats()
+        self._evicted: list[int] = []
 
     @property
     def num_free(self) -> int:
@@ -91,9 +94,15 @@ class BlockPool:
                     del self.cached[block.block_hash]
                 block.block_hash = None
                 self.stats.evictions += 1
+                self._evicted.append(block.block_id)
             block.ref_count = 1
             out.append(block)
         return out
+
+    def take_evicted(self) -> list[int]:
+        """The cached blocks that were overwritten since this was last called."""
+        evicted, self._evicted = self._evicted, []
+        return evicted
 
     def touch(self, blocks: Iterable[Block]) -> None:
         """Take a reference to cached blocks (a prefix-cache hit)."""
@@ -110,6 +119,8 @@ class BlockPool:
                 raise AssertionError(f"double free of {block}")
             if block.ref_count == 0:
                 self.free[block.block_id] = block
+                if block.block_hash is None:  # nothing worth keeping: reuse it first
+                    self.free.move_to_end(block.block_id, last=False)
 
     def register(self, block: Block, block_hash: bytes) -> None:
         """Make a full block findable by its prefix hash."""
@@ -117,6 +128,12 @@ class BlockPool:
             return  # already registered, or an identical block got there first
         block.block_hash = block_hash
         self.cached[block_hash] = block
+
+    def forget_prefixes(self) -> None:
+        """Make every cached block unfindable (blocks in use stay with their requests)."""
+        for block in self.cached.values():
+            block.block_hash = None
+        self.cached.clear()
 
 
 class KVCacheManager:
@@ -198,7 +215,13 @@ class KVCacheManager:
         return True
 
     def cache_blocks(self, req: _Sequence, num_valid_tokens: int) -> None:
-        """Register the full blocks among the first ``num_valid_tokens`` cache rows."""
+        """Register the full blocks among the first ``num_valid_tokens`` cache rows.
+
+        The scheduler already registers the blocks a step is about to compute.
+        That is early enough to share them within the same step, because every
+        layer writes all new keys and values before it reads any, and it is
+        safe as long as a failed step calls ``forget_prefixes``.
+        """
         if not self.enable_caching:
             return
         blocks = self._blocks.get(req.request_id, [])
@@ -208,6 +231,9 @@ class KVCacheManager:
         for i in range(done, full):
             self.pool.register(blocks[i], hashes[i])
         self._num_registered[req.request_id] = max(done, full)
+
+    def forget_prefixes(self) -> None:
+        self.pool.forget_prefixes()
 
     def free(self, req: _Sequence, *, keep_hashes: bool = False) -> None:
         """Release a request's blocks, tail first.  Preempted requests keep their hashes."""

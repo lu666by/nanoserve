@@ -30,7 +30,7 @@ jobs:
           /tmp/wheel/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
           /tmp/wheel/bin/pip install dist/*.whl
           /tmp/wheel/bin/python -c "import nanoserve; print(nanoserve.__version__)"
-          /tmp/wheel/bin/nanoserve --help > /dev/null
+          /tmp/wheel/bin/nanoserve demo -o /tmp/demo.html
       - uses: actions/upload-artifact@v4
         with:
           name: dist

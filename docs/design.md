@@ -2,7 +2,8 @@
 
 This document walks through the engine in the order a request meets it. Each
 section names the file to read next; none of them is longer than a few
-hundred lines.
+hundred lines. To see what the sections describe, run `nanoserve demo` and open
+the page it writes: section 8 is about where that comes from.
 
 ```
  HTTP / Python API
@@ -80,7 +81,7 @@ simply *is* the query-length dimension.
 This is the gather-based PagedAttention that vLLM's documentation calls the
 reference implementation: correct and portable, and on a GPU slower than a
 kernel that reads blocks in place. On a CPU the gather is a modest share of
-the step time (see the profile in the README); the projections dominate.
+the step time (see [benchmarks.md](benchmarks.md)); the projections dominate.
 
 ## 2. Blocks, reference counts and prefix caching — `block_manager.py`
 
@@ -90,8 +91,8 @@ no references sit in an `OrderedDict` used as an LRU free queue.
 A **full** block gets a hash: BLAKE2b over the parent block's hash and the
 block's own token ids. Chaining makes the hash name the whole prefix — two
 blocks with the same 16 tokens after different prefixes hash differently.
-Full blocks are registered in a `hash → block` map as soon as their K/V
-values are computed.
+Full blocks are registered in a `hash → block` map as soon as a step is
+scheduled that computes their K/V values.
 
 When a request finishes, its blocks are released but **not wiped**: they
 keep their hash and stay findable until the memory is needed for something
@@ -114,12 +115,18 @@ Details that are easy to get wrong:
   on.
 * **Eviction order.** A request releases its blocks tail first. The free
   queue evicts from the front, so a sequence's private tail goes before the
-  prefix that other requests are likely to share.
-* **Only valid rows are registered.** A block is hashed only once every row
-  in it holds computed K/V. With speculative decoding the cache briefly holds
-  K/V for draft tokens that are later rejected; registration uses the
-  number of *accepted* tokens (and, with a draft model, the minimum over both
-  models' caches).
+  prefix that other requests are likely to share. Blocks without a hash (a
+  half-filled last block) hold nothing worth keeping and go to the very front.
+* **Sharing within a step.** `n = 8` puts eight copies of a prompt into the
+  same step. They still compute it once, because blocks are registered when the
+  step is scheduled, not when it is done, and every layer writes all new K/V
+  before it reads any. The price: if the step fails, those blocks hold garbage
+  under a valid name, so a failed step forgets the whole prefix cache
+  (`Scheduler.restart_all`).
+* **Only real tokens are registered.** With speculative decoding the cache
+  briefly holds K/V for draft tokens that are later rejected; registration
+  uses the number of *accepted* tokens (and, with a draft model, the minimum
+  over both models' caches).
 
 ## 3. Continuous batching under a token budget — `scheduler.py`
 
@@ -143,7 +150,8 @@ reset to "nothing computed", and it goes to the front of the waiting queue.
 It is recomputed later from its prompt plus the tokens it had generated —
 which usually hits the prefix cache, since its blocks were just released
 with their hashes intact. No new requests are admitted in a step that had to
-preempt.
+preempt. Draft tokens never cause a preemption: a request that gets no block
+for them decodes without them.
 
 Preemption never targets an older request for a younger one, which
 guarantees progress: the oldest request can always finish, because
@@ -203,20 +211,43 @@ prefix-cache hit is only registered once both caches hold the block.
   independently with `transformers`, so an off-by-one between positions,
   models or requests cannot hide behind the statistics.
 
+A draft may have a smaller vocabulary than the target (checkpoints pad it
+differently). Its missing logits count as `-inf`, and a token it does not know
+is fed to it as some other token: that can cost acceptance, never correctness.
+
 ## 5. Sampling — `sampling.py`
 
 Logits are processed in float32: temperature, then top-k, then top-p (drop a
 token once the mass ranked above it reaches `top_p`, matching
-`transformers`), then min-p. Greedy rows become one-hot. Each row is sampled
-with `torch.multinomial` and that request's generator; greedy-only batches
+`transformers`), then min-p. Greedy rows become one-hot; greedy-only batches
 skip all of it for one `argmax`.
+
+The obvious implementation — sort each row, call `torch.multinomial` — costs
+0.7 s per step for 16 requests and a 151,936-token vocabulary, many times the
+forward pass. Three things bring that down to 19 ms
+([`benchmarks/sampling.py`](../benchmarks/sampling.py)):
+
+* the whole batch is processed at once, each row with its own settings;
+* top-p takes the 1,024 most likely tokens, which nearly always contain the
+  nucleus. Whether they do is known for certain — the mass above the last of
+  them has reached `top_p` — and rows where they do not look at more;
+* a token is drawn by inverting the cumulative distribution with one uniform
+  random number. `multinomial` draws one per vocabulary entry. The sums need
+  float64: in float32, tens of thousands of tokens at 1e-9 each add nothing to
+  a sum near 1 and could never be sampled.
+
+A tiny temperature would overflow `logits / T`. Shifting the largest logit to 0
+first makes that impossible, and the result tends to greedy as it should.
 
 ## 6. Text — `tokenizer.py`
 
 Tokenization uses the Rust `tokenizers` library directly on
 `tokenizer.json`; chat templates are rendered with a Jinja environment that
 mirrors `transformers` (`trim_blocks`, `lstrip_blocks`, loop controls,
-`tojson`, `raise_exception`, `strftime_now`). The real-checkpoint CI job
+`tojson`, `raise_exception`, `strftime_now`). A checkpoint can carry several
+templates; which one is used follows `transformers` too: `chat_template.jinja`
+wins over `tokenizer_config.json`, and a template named `tool_use` renders the
+requests that offer tools. The real-checkpoint CI job
 asserts that rendered templates and token ids are identical to
 `transformers` for every model it tests.
 
@@ -226,14 +257,15 @@ U+FFFD; SentencePiece-style decoders drop the leading space of the first
 token in a decode call. `IncrementalDetokenizer` re-decodes a short window
 that starts a few tokens back (seeded with the end of the prompt), emits
 only the difference, and waits while the text ends in an incomplete
-character.
+character. If the request ends there, everything before that character is
+still sent.
 
 **Stop strings** are matched on decoded text, searching only the region a
 new token can affect. While a request runs, the last
 `len(longest stop string) − 1` characters are held back, so a client never
 receives half of a stop string that is then retracted.
 
-## 7. Serving — `server.py`
+## 7. Serving — `server.py`, `tools.py`
 
 The engine is synchronous; a thread loops over `step()`. HTTP handlers run on
 an asyncio loop and talk to the engine thread through a locked inbox
@@ -245,19 +277,76 @@ loop stays responsive while the model runs.
   `n > 1`, `stop`, `seed`, `stream_options.include_usage`, plus
   `top_k`, `min_p`, `ignore_eos`, `stop_token_ids`.
 * `usage.prompt_tokens_details.cached_tokens` reports prefix-cache hits.
-* Unsupported parameters (`logprobs`, penalties, `tools`, …) are rejected
-  with a 400 instead of silently ignored.
+* Tool calling on `/v1/chat/completions`: `tools` go into the chat template,
+  and Hermes-style `<tool_call>` blocks are returned as OpenAI `tool_calls`
+  (streamed too: prose streams live and only a possible call is held back).
+* `chat_template_kwargs` are passed to the template, which is how clients turn
+  off Qwen3's thinking; `parallel_tool_calls: false` returns the first call only.
+* Unsupported parameters (`logprobs`, penalties, `response_format`, `guided_*`,
+  forced `tool_choice`, …) are rejected with a 400 instead of silently ignored.
+* One request cannot hurt the others. Everything a client controls is checked
+  before it reaches the engine thread. A step that fails anyway fails the
+  requests in it and the thread goes on; should the thread itself die, waiting
+  clients get an error and `/health` turns into a 503.
 * A client that disconnects is aborted; its blocks are freed at the next
   step (`test_client_disconnect_aborts_the_request`).
 * `/metrics` exports Prometheus counters, gauges and TTFT/latency histograms.
 
-## 8. What is deliberately missing
+## 8. The flight recorder: `trace.py`, `trace.html`
+
+`engine.record()` attaches a recorder that writes down every step, and
+`recorder.save("run.html")` makes a page that replays them. Sections 2 to 4
+are about decisions that leave no mark on the output: a request that waited
+behind a long prompt, or was preempted and computed twice, is only slow. The
+recorder says which it was.
+
+**Reasons are noted where they arise.** When the scheduler stops admitting
+requests it says why (`held_back`: the budget, the batch size, the blocks or a
+preemption), and so it does when a request gets fewer tokens than it could have
+used (`cut_by`) or loses its blocks (`Preemption.needed_by`). The recorder
+copies this. Neither it nor the page ever concludes a reason from numbers. The
+one thing that the page works out itself is where to look first: the longest
+pause between two tokens of a request, and the step in which that request lost
+its blocks or, if it did not, the step that took longest.
+
+**Only changes are written down.** A step touches the blocks of the requests in
+it and no others, so the recorder notes who took which blocks, who gave some
+back, and which cached prefixes were overwritten. `BlockMap` rebuilds the whole
+cache from that, once in Python and once in the page. The pool is read as a
+whole only when a recording starts and after a failed step, when the engine
+itself starts over. So the cost of a step does not depend on the size of the
+cache.
+
+**The last few thousand steps are kept.** A step that is forgotten is first
+applied to the cache the trace starts from, so what is left still replays
+correctly, and a server can record for as long as it runs.
+
+**Nobody waits.** The engine thread files a finished step under a lock, and a
+reader copies the list of steps under the same lock. A filed step is never
+changed again, so all the slow work, such as writing out the JSON, happens
+outside it.
+
+**No text.** Traces are made to be sent to somebody else, so prompts, outputs
+and token ids stay out of them, and of an exception only the type is noted,
+because its message might quote a prompt. Request ids are in them.
+
+**Testing it.** `tests/test_trace.py` runs random workloads with speculation,
+preemption, cancelled requests and failing steps, and compares the replayed
+cache, batch and queue with the real ones while the model runs and after every
+step. The script of the page goes through the same test in Node, and the sums
+in a trace must be those of the engine's counters. What the page says about a
+few small runs is compared word for word.
+
+## 9. What is deliberately missing
 
 * **Custom kernels and CUDA graphs.** The point is readability and running
   anywhere PyTorch runs. On a GPU a fused paged-attention kernel and CUDA
   graphs for decode steps would be the next things to add.
 * **Tensor/pipeline parallelism, quantization, LoRA, multimodal inputs.**
-* **logprobs, presence/frequency penalties, guided decoding, tool calling.**
+* **logprobs, penalties, guided decoding and JSON mode.** Tool calling
+  supports Hermes `<tool_call>` blocks with `tool_choice` `"auto"` or `"none"`;
+  forced tool calls and non-Hermes tool formats (e.g. Llama 3.x JSON) are not
+  implemented.
 * **Sliding-window attention** (Qwen2's optional `use_sliding_window`) and
   RoPE variants other than default/linear/llama3 (YaRN, dynamic NTK).
 * **Swapping to CPU memory on preemption.** Recompute plus the prefix cache

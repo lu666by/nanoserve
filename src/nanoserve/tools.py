@@ -50,11 +50,15 @@ def _calls_in(body: str) -> list[ToolCall] | None:
     except ValueError:
         return None
     items = value if isinstance(value, list) else [value]  # SmolLM2 writes a list
+    if not items:
+        return None
     calls = []
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
             return None
-        args = item.get("arguments", item.get("parameters", {}))
+        args = item.get("arguments", item.get("parameters"))
+        if args is None:  # a function without parameters: clients expect an object
+            args = {}
         if isinstance(args, str):
             try:
                 json.loads(args)
@@ -106,34 +110,66 @@ class ToolCallStream:
     """Incremental :func:`parse_tool_calls` for one streamed choice.
 
     ``feed()`` returns the text that can be sent as ``content`` right away.
-    From the first ``<tool_call>`` on, everything is held back; ``finish()``
-    returns the rest of the content and the calls once generation is over.
+    Leading whitespace is held until prose or a call arrives so a pure tool
+    call matches :func:`parse_tool_calls`.  Closed ``<tool_call>`` blocks that
+    are not valid calls are flushed verbatim so streaming resumes immediately;
+    from the first valid call on, trailing text is held for ``finish()``.
     """
 
     def __init__(self) -> None:
         self._pending = ""
-        self._held: list[str] | None = None  # set once a call has started
+        self._emitted_prose = False
+        self._calls: list[ToolCall] = []
 
     def feed(self, text: str) -> str:
-        if self._held is not None:
-            self._held.append(text)
-            return ""
         self._pending += text
-        start = self._pending.find(OPEN)
-        if start >= 0:
-            out, self._held = self._pending[:start], [self._pending[start:]]
-            self._pending = ""
-            return out
-        keep = _partial_suffix(self._pending, OPEN)
-        cut = len(self._pending) - keep
-        out, self._pending = self._pending[:cut], self._pending[cut:]
-        return out
+        if self._calls:
+            return ""
+        out: list[str] = []
+        while self._pending:
+            start = self._pending.find(OPEN)
+            if start < 0:
+                keep = _partial_suffix(self._pending, OPEN)
+                cut = len(self._pending) - keep
+                safe = self._pending[:cut]
+                if self._emitted_prose or safe.strip():
+                    out.append(safe)
+                    self._pending = self._pending[cut:]
+                    if safe.strip():
+                        self._emitted_prose = True
+                break
+            before = self._pending[:start]
+            end = self._pending.find(CLOSE, start)
+            if end < 0:
+                if self._emitted_prose or before.strip():
+                    out.append(before)
+                    self._pending = self._pending[start:]
+                    self._emitted_prose = True
+                break
+            block_end = end + len(CLOSE)
+            found = _calls_in(self._pending[start + len(OPEN) : end].strip())
+            if found is None:
+                out.append(self._pending[:block_end])
+                self._pending = self._pending[block_end:]
+                self._emitted_prose = True
+                continue
+            lead = before if self._emitted_prose else before.lstrip()
+            if lead:
+                out.append(lead)
+                if lead.strip():
+                    self._emitted_prose = True
+            self._calls.extend(found)
+            self._pending = self._pending[block_end:]
+            break
+        return "".join(out)
 
     def finish(self) -> tuple[str, list[ToolCall]]:
-        if self._held is None:
-            out, self._pending = self._pending, ""
-            return out, []
-        content, calls = parse_tool_calls("".join(self._held))
-        if calls:
-            return content, calls
-        return "".join(self._held), []
+        pending, self._pending = self._pending, ""
+        if not self._calls and OPEN not in pending:
+            return pending, []
+        content, more = parse_tool_calls(pending)
+        calls = [*self._calls, *more]
+        self._calls = []
+        if not calls:
+            return pending, []
+        return (content.rstrip() if self._emitted_prose else content.strip()), calls

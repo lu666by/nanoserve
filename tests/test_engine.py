@@ -7,7 +7,7 @@ import dataclasses
 import pytest
 import torch
 
-from nanoserve import LLM, EngineConfig, LLMEngine, SamplingParams, load_model
+from nanoserve import LLM, EngineConfig, LLMEngine, SamplingParams, Tokenizer, load_model
 
 from .conftest import hf_greedy, random_prompts
 
@@ -139,3 +139,138 @@ def test_chat_uses_the_template(qwen2):
     assert ids[0] == tok.token_to_id("<|im_start|>")
     out = llm.chat([{"role": "user", "content": "hi"}], SamplingParams(max_tokens=5, seed=0))
     assert out[0].prompt_token_ids == ids
+
+
+def test_prompt_token_accounting_edge_cases(qwen2):
+    path, _ = qwen2
+    # 1-token prompt
+    llm = LLM(path, EngineConfig(block_size=4, num_blocks=64))
+    llm.generate([[5]], SamplingParams(max_tokens=3, temperature=0, ignore_eos=True))
+    assert llm.engine.stats.prompt_tokens == 1
+
+    # Prefix-cache hit leaving exactly 1 uncached prompt token (prompt len 5, 4 cached)
+    llm2 = LLM(path, EngineConfig(block_size=4, num_blocks=64))
+    llm2.generate([[5, 6, 7, 8, 9]], SamplingParams(max_tokens=2, temperature=0, ignore_eos=True))
+    assert llm2.engine.stats.prompt_tokens == 5
+    llm2.generate([[5, 6, 7, 8, 10]], SamplingParams(max_tokens=2, temperature=0, ignore_eos=True))
+    assert llm2.engine.stats.prompt_tokens == 6
+
+    # Chunked prefill ending in a 1-token chunk (prompt len 5, budget 4 -> chunks 4 and 1)
+    llm3 = LLM(path, EngineConfig(block_size=4, num_blocks=64, max_num_batched_tokens=4))
+    llm3.generate([[5, 6, 7, 8, 9]], SamplingParams(max_tokens=3, temperature=0, ignore_eos=True))
+    assert llm3.engine.stats.prompt_tokens == 5
+
+    # Preemption recomputes prompt + generated tokens, but only prompt tokens count
+    prompts = random_prompts(6, 5, 20, seed=19)
+    llm4 = LLM(path, EngineConfig(block_size=4, num_blocks=20, max_num_batched_tokens=16))
+    llm4.generate(prompts, SamplingParams(max_tokens=20, temperature=0, ignore_eos=True))
+    assert llm4.engine.scheduler.num_preemptions > 0
+    total_prompt = sum(len(p) for p in prompts)
+    total_generated = llm4.engine.stats.generation_tokens
+    assert llm4.engine.stats.prompt_tokens >= total_prompt
+    assert llm4.engine.stats.prompt_tokens < total_prompt + total_generated
+
+
+def test_identical_prompts_in_one_step_are_computed_once(qwen2):
+    """The second copy reads K/V that the first writes in the very same forward pass."""
+    path, hf = qwen2
+    prompt = random_prompts(1, 41, 41, seed=20)[0]
+    llm = LLM(path, block_size=4, num_blocks=256, max_num_batched_tokens=512)
+    outs = llm.generate([prompt] * 5 + [[*prompt[:20], 7, 8, 9]], GREEDY)
+    expected = hf_greedy(hf, prompt, 24)
+    assert [o.token_ids for o in outs[:5]] == [expected] * 5
+    assert outs[5].token_ids == hf_greedy(hf, [*prompt[:20], 7, 8, 9], 24)
+    assert llm.engine.stats.prompt_tokens == 41 + 4 * 1 + 3
+    assert [o.num_cached_tokens for o in outs] == [0, 40, 40, 40, 40, 20]
+
+
+def test_a_failed_step_does_not_poison_the_cache(qwen2, monkeypatch):
+    path, hf = qwen2
+    prompts = random_prompts(3, 20, 30, seed=21)
+    llm = LLM(path, block_size=4, num_blocks=128, max_num_batched_tokens=24)
+    engine = llm.engine
+    ids = [engine.add_request(p, GREEDY) for p in prompts]
+    real, calls = engine.runner.execute, iter(range(100))
+
+    def flaky(sched):
+        if next(calls) in (0, 5):
+            raise RuntimeError("out of memory")
+        return real(sched)
+
+    monkeypatch.setattr(engine.runner, "execute", flaky)
+    final, failures = {}, 0
+    while engine.has_unfinished_requests():
+        try:
+            final.update({o.request_id: o.token_ids for o in engine.step()})
+        except RuntimeError:
+            failures += 1
+    assert failures == 2
+    assert [final[i] for i in ids] == [hf_greedy(hf, p, 24) for p in prompts]
+
+
+def test_generate_leaves_nothing_behind_after_an_error(qwen2, monkeypatch):
+    path, _ = qwen2
+    llm = LLM(path, block_size=4, num_blocks=64)
+    with pytest.raises(ValueError, match="outside the vocabulary"):
+        llm.generate([[5, 6, 7], [5, 6, 99999]], GREEDY)
+    assert not llm.engine.has_unfinished_requests()
+
+    def interrupted(sched):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(llm.engine.runner, "execute", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            llm.generate([[5, 6, 7]], GREEDY)
+    assert not llm.engine.has_unfinished_requests() and llm.engine.kv.usage == 0
+    assert len(llm.generate([[5, 6, 7]], GREEDY)) == 1
+
+
+def test_llm_arguments_work_the_same_for_paths_and_models(qwen2, draft_checkpoint):
+    path, _ = qwen2
+    tok = Tokenizer.from_pretrained(path)
+    base = EngineConfig(block_size=4, num_blocks=64)
+    loaded = load_model(path, torch.float32, "cpu")
+    draft = load_model(draft_checkpoint, torch.float32, "cpu")
+    for model in (path, loaded):
+        for draft_model in (draft_checkpoint, str(draft_checkpoint), draft):
+            engine = LLM(model, base, tokenizer=tok, draft_model=draft_model, max_num_seqs=3).engine
+            assert engine.speculative and engine.tokenizer is tok
+            assert (engine.config.num_blocks, engine.config.max_num_seqs) == (64, 3)
+        named = dataclasses.replace(base, draft_model=draft_checkpoint)
+        assert LLM(model, named).engine.speculative
+        assert not LLM(model, named, num_speculative_tokens=0).engine.speculative
+    assert base.max_num_seqs == 64  # the caller's config is left alone
+    with pytest.raises(TypeError, match="max_seqs"):
+        LLM(loaded, max_seqs=3)
+
+
+def test_kv_cache_memory_includes_the_draft_model(qwen2, draft_checkpoint):
+    engine = LLM(qwen2[0], kv_cache_memory=1 << 20, draft_model=draft_checkpoint).engine
+    caches = [t for c in (*engine.runner.caches, *engine.runner.draft_caches) for t in c]
+    used = sum(t.numel() * t.element_size() for t in caches)
+    assert 0.95 * (1 << 20) < used <= 1 << 20
+
+
+def test_from_pretrained_forwards_revisions(qwen2, draft_checkpoint, monkeypatch):
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    path, _ = qwen2
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_snapshot_download(repo_id, revision=None, allow_patterns=None):
+        calls.append((repo_id, revision))
+        return str(draft_checkpoint if "draft" in repo_id else path)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    config = EngineConfig(
+        block_size=4,
+        num_blocks=64,
+        revision="main-rev",
+        draft_model="org/draft",
+        draft_revision="draft-rev",
+    )
+    LLMEngine.from_pretrained("org/target", config)
+    assert calls == [("org/target", "main-rev"), ("org/draft", "draft-rev")]
+    calls.clear()
+    LLMEngine.from_pretrained("org/target", config, revision="override-rev")
+    assert calls == [("org/target", "override-rev"), ("org/draft", "draft-rev")]

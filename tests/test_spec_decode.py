@@ -9,7 +9,7 @@ import nanoserve.runner as runner_module
 from nanoserve import LLM, EngineConfig, SamplingParams, load_model
 from nanoserve.sampling import logits_to_probs
 
-from .conftest import hf_greedy, random_prompts
+from .conftest import hf_greedy, random_prompts, save_checkpoint
 
 
 def spec_llm(target_path, draft_path, k=4, **kw):
@@ -42,6 +42,17 @@ def test_greedy_spec_survives_preemption_and_prefix_caching(qwen2, draft_checkpo
     assert llm.engine.scheduler.num_preemptions > 0
     assert llm.engine.kv.stats.hits > 0
     assert [o.token_ids for o in outs] == [hf_greedy(hf, p, 24) for p in prompts]
+
+
+def test_tokens_the_draft_does_not_know(qwen2, tmp_path):
+    """Vocabularies are padded differently; a prompt may use ids the draft has no row for."""
+    path, hf = qwen2
+    save_checkpoint("qwen2", tmp_path, seed=2, vocab_size=300)
+    prompts = [[310, 5, 319, 6, 7], [8, 9, 300]]
+    llm = spec_llm(path, tmp_path, 3)
+    outs = llm.generate(prompts, SamplingParams(max_tokens=16, temperature=0, ignore_eos=True))
+    assert [o.token_ids for o in outs] == [hf_greedy(hf, p, 16) for p in prompts]
+    assert llm.engine.stats.spec_steps > 0
 
 
 def test_a_perfect_draft_is_always_accepted(qwen2):
