@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0
+## 0.3.0 — 2026-12-25
 
 You can watch the engine at work now: a recorder writes down what every step did and why, and a page
 replays it. Sampling is many times faster, and a bad request no longer takes the server down.
