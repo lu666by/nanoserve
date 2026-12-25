@@ -21,8 +21,8 @@ runs out. From outside, all of that looks the same: an answer that was fast, or 
 **nanoserve is an inference engine that shows you every one of these decisions, with the reason, and that is
 small enough to read.** It has what makes vLLM fast (PagedAttention, prefix caching, continuous batching,
 speculative decoding) in 1,440 lines of plain PyTorch. It serves Llama, Qwen2 and Qwen3 models
-through an OpenAI-compatible API, on a laptop CPU or a GPU. With greedy decoding, it gives the same tokens as
-Hugging Face `transformers`.
+through an OpenAI-compatible API, on a laptop CPU or a GPU. In full precision (float32), greedy decoding gives
+the same tokens as Hugging Face `transformers`.
 
 ```bash
 pip install nanoserve
@@ -150,7 +150,9 @@ Serving bugs are rarely crashes. They are an off-by-one in a mask that makes the
 - The same weights give the same logits as `transformers`, for every architecture, for prompts cut into uneven
   chunks, and for batches that mix prompts with decoding.
 - Greedy answers are identical to `transformers.generate`, also while requests are preempted and recomputed
-  because the KV cache is far too small.
+  because the KV cache is far too small. That is in float32. In bfloat16, the default on a GPU, rounding depends
+  on the batch: about half of the answers of up to 64 tokens differ somewhere, and as many do when `transformers`
+  itself works in batches ([measured](https://github.com/lu666by/nanoserve/blob/main/docs/testing.md#the-same-tokens)).
 - Speculative decoding gives exactly the tokens of the large model, or, when sampling, its distribution.
 - A replayed recording is compared with the engine's own state in every step of random runs.
 - In CI, the same is checked with real SmolLM2, Qwen2.5 and Qwen3 checkpoints, on Linux, and the test suite runs

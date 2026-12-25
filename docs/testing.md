@@ -45,3 +45,24 @@ wherever there is one.
 pip install -e ".[dev]"
 pytest -q
 ```
+
+## The same tokens?
+
+In float32, yes. [`benchmarks/same_tokens.py`](../benchmarks/same_tokens.py) asks 100 short questions and
+counts the greedy answers of up to 64 tokens that are the same, token for token, as those of
+`transformers.generate` for one question at a time. nanoserve answers 16 at a time, in steps of 64
+tokens, with a KV cache of 1,024 tokens, so requests are preempted and recomputed. For comparison,
+`transformers` answers in batches of 16 as well. On an RTX 3060 Laptop GPU:
+
+| | nanoserve | `transformers` in batches |
+|---|---:|---:|
+| SmolLM2-135M-Instruct, float32 | **100 of 100** | 100 of 100 |
+| SmolLM2-360M-Instruct, float32 | **100 of 100** | 100 of 100 |
+| SmolLM2-135M-Instruct, bfloat16 | 46 of 100 | 40 of 100 |
+| SmolLM2-360M-Instruct, bfloat16 | 50 of 100 | 50 of 100 |
+
+bfloat16, the default on a GPU, keeps only two or three digits of a number. How the last one is rounded
+depends on the shape of the batch, and when two tokens are nearly equally likely, that decides which one
+comes first. From there on the answers are different. Where nanoserve's answer left that of
+`transformers`, the logits of the two tokens, as `transformers` computes them, were at most 0.25 apart.
+`--dtype float32` avoids this, for twice the memory.

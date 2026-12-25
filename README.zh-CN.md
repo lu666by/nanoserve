@@ -16,7 +16,7 @@
 
 大模型服务器每时每刻都在做决定，而你一个也看不到：把新请求塞进正在运行的批次，把长提示词切成几段，按块分配内存，内存不够时再收回来。从外面看都一样：这次回答快，那次回答慢。
 
-**nanoserve 是一个推理引擎，它把每一个决定连同原因都展示给你，而且小到可以读完。** 让 vLLM 跑得快的那几项技术（PagedAttention、前缀缓存、连续批处理、投机解码），它用 1,440 行纯 PyTorch 实现。它通过兼容 OpenAI 的接口运行 Llama、Qwen2、Qwen3 模型，笔记本的 CPU 就能跑，也能用显卡；贪心解码时，生成的 token 和 Hugging Face `transformers` 一模一样。
+**nanoserve 是一个推理引擎，它把每一个决定连同原因都展示给你，而且小到可以读完。** 让 vLLM 跑得快的那几项技术（PagedAttention、前缀缓存、连续批处理、投机解码），它用 1,440 行纯 PyTorch 实现。它通过兼容 OpenAI 的接口运行 Llama、Qwen2、Qwen3 模型，笔记本的 CPU 就能跑，也能用显卡；单精度（float32）下做贪心解码，生成的 token 和 Hugging Face `transformers` 一模一样。
 
 ```bash
 pip install nanoserve
@@ -113,7 +113,7 @@ for chunk in stream:
 推理引擎的错误很少表现为崩溃，更多是掩码差了一位，模型因此变差一点点，却没人发现。所以只要存在独立的实现，300 项测试就拿它来对照：
 
 - 同样的权重，输出的 logits 和 `transformers` 一致：每种架构都测，提示词切成长短不一的几段也测，提示词和生成混在同一批里也测。
-- 贪心解码的回答和 `transformers.generate` 完全相同，哪怕 KV 缓存小得多，请求不断被抢占、重算。
+- 贪心解码的回答和 `transformers.generate` 完全相同，哪怕 KV 缓存小得多，请求不断被抢占、重算。这说的是 float32。显卡上默认用 bfloat16，舍入结果会随批次变化：最多 64 个 token 的回答，大约一半会在某处分岔；`transformers` 自己成批跑，也有差不多一半和逐条跑不同（[实测](https://github.com/lu666by/nanoserve/blob/main/docs/testing.md#the-same-tokens)）。
 - 投机解码得到的正是大模型自己的 token；采样时，分布与大模型相同。
 - 随机运行的每一步，回放出来的状态都和引擎自己的状态比对。
 - 自动测试还会用真实的 SmolLM2、Qwen2.5、Qwen3 模型在 Linux 上做同样的对照；测试集在 Linux、Windows、macOS 上都会运行。

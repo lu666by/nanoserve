@@ -159,9 +159,10 @@ guarantees progress: the oldest request can always finish, because
 
 **Determinism across preemption.** Each request samples from its own
 `torch.Generator`, which only advances when that request samples a token.
-Recomputing a preempted request's prefix draws no random numbers, so a
-seeded request produces the same tokens whether or not it was preempted and
-whatever else shares its batches (`test_seeded_sampling_does_not_depend_on_the_batch`).
+Recomputing a preempted request's prefix draws no random numbers, so, apart
+from [rounding](testing.md#the-same-tokens), a seeded request produces the same
+tokens whether or not it was preempted and whatever else shares its batches
+(`test_seeded_sampling_does_not_depend_on_the_batch`).
 
 ## 4. Speculative decoding — `runner.py`, `sampling.py`
 
